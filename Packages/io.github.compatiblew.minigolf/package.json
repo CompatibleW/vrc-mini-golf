@@ -1,0 +1,14 @@
+{
+  "name": "io.github.compatiblew.minigolf",
+  "displayName": "VRC Mini Golf",
+  "version": "1.0.0-beta.1",
+  "unity": "2022.3",
+  "description": "Drop-in mini golf for VRChat worlds: any number of courses and holes, per-player putters and balls, scorecards, angle-lock putting.",
+  "author": {
+    "name": "Compatible"
+  },
+  "vpmDependencies": {
+    "com.vrchat.worlds": "3.10.x"
+  },
+  "license": "MIT"
+}

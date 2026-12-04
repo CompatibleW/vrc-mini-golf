@@ -1,0 +1,17 @@
+{
+  "name": "VRC Mini Golf",
+  "id": "io.github.compatiblew.minigolf.listing",
+  "url": "https://compatiblew.github.io/vrc-mini-golf/index.json",
+  "author": {
+    "name": "Compatible",
+    "url": "https://github.com/CompatibleW/vrc-mini-golf"
+  },
+  "description": "Drop-in mini golf for VRChat worlds.",
+  "infoLink": {
+    "text": "Source, docs and issues on GitHub",
+    "url": "https://github.com/CompatibleW/vrc-mini-golf"
+  },
+  "githubRepos": [
+    "CompatibleW/vrc-mini-golf"
+  ]
+}

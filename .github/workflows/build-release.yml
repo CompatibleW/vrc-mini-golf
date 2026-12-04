@@ -1,0 +1,94 @@
+name: Build Release
+
+# Zips Packages/<package> and publishes it as a GitHub release tagged with its version.
+# Build Repo Listing then adds the release to the VCC listing. Started by the "Release
+# to VCC" workflow in the private source repo, right after it copies the package here.
+# Adapted from VRChat's template-package (.github/workflows/release.yml): the package name
+# is fixed here instead of a PACKAGE_NAME variable, the version is read with jq, a version
+# already released is refused, and only the zip is published (the VCC is the one
+# supported install, so there's no .unitypackage).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release. Must match package.json; leave empty to release package.json's version."
+        required: false
+        type: string
+      notes:
+        description: "Extra release notes, e.g. platforms not verified on a real device (optional)."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+env:
+  PACKAGE_NAME: io.github.compatiblew.minigolf
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read the version
+        id: version
+        env:
+          WANTED: ${{ inputs.version }}
+        run: |
+          version=$(jq -r .version "Packages/$PACKAGE_NAME/package.json")
+          if [ -z "$version" ] || [ "$version" = "null" ]; then
+            echo "::error::Packages/$PACKAGE_NAME/package.json has no version."
+            exit 1
+          fi
+          if [ -n "$WANTED" ] && [ "$WANTED" != "$version" ]; then
+            echo "::error::Asked to release $WANTED, but package.json here is $version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # A published version is never replaced or removed: creators' projects restore it by number.
+      - name: Refuse a version that is already released
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" > /dev/null; then
+            echo "::error::$VERSION is already released. Raise the version in the source repo and release again."
+            exit 1
+          fi
+
+      - name: Zip the package
+        working-directory: Packages/${{ env.PACKAGE_NAME }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: zip -r "$GITHUB_WORKSPACE/$PACKAGE_NAME-$VERSION.zip" .
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          listing="https://compatiblew.github.io/vrc-mini-golf/"
+          notes="Install or update through the VRChat Creator Companion: add the listing from $listing, then add or update VRC Mini Golf in your project."
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+            notes="$notes"$'\n\n'"This is a pre-release: the VCC shows it only with pre-release packages turned on in its settings."
+          fi
+          if [ -n "$EXTRA_NOTES" ]; then
+            notes="$notes"$'\n\n'"$EXTRA_NOTES"
+          fi
+          if [ -f "Packages/$PACKAGE_NAME/CHANGELOG.md" ]; then
+            notes="$notes"$'\n\n'"What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/Packages/$PACKAGE_NAME/CHANGELOG.md)."
+          fi
+          gh release create "$VERSION" "$PACKAGE_NAME-$VERSION.zip" "Packages/$PACKAGE_NAME/package.json" \
+            --target "$GITHUB_SHA" --title "VRC Mini Golf $VERSION" --notes "$notes" "${flags[@]}"
