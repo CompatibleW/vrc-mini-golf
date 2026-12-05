@@ -69,6 +69,20 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void The_docs_and_changelog_links_open_the_published_pages()
+        {
+            // The release copies this folder into the public repo (ADR 0004), so the links open
+            // the files that ship in the package.
+            // Read from the file: Unity's PackageInfo left changelogUrl empty in one run here.
+            const string docs = "https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/Documentation~/getting-started.md";
+            StringAssert.Contains("\"documentationUrl\": \"" + docs + "\"", ManifestText());
+            StringAssert.Contains("\"changelogUrl\": \"https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/CHANGELOG.md\"",
+                ManifestText());
+            Assert.AreEqual(docs, Compatible.MiniGolf.Editor.MiniGolfInstaller.GettingStartedUrl(),
+                "Add to Scene's \"Add and open Getting started\" opens the docs.");
+        }
+
+        [Test]
         public void The_description_is_one_line()
         {
             // A line break distorts the listing's landing page.

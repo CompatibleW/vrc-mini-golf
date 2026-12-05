@@ -7,10 +7,13 @@ namespace Compatible.MiniGolf
     /// One hole: where the ball starts, where the cup is, its par and its play area.
     /// The creator builds the geometry; this only needs the markers.
     /// </summary>
+    [HelpURL("https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/Documentation~/building-holes.md")]
     [UdonBehaviourSyncMode(BehaviourSyncMode.None)]
     public class GolfHole : UdonSharpBehaviour
     {
+        [Tooltip("The hole's own name (optional), shown under its number on the tee panel. The number comes from the hole's place in the Hierarchy.")]
         public string holeName = "";
+        [Tooltip("Par: the number of strokes the hole is expected to take. At least 1.")]
         public int par = 3;
 
         [Tooltip("Where the ball is placed. Put it on the tee pad surface.")]
@@ -36,6 +39,19 @@ namespace Compatible.MiniGolf
 
         [Tooltip("Contact offset for this hole's own colliders, metres. Unity's 1 cm default makes the ball 'touch' edges early: seams and the foot of a ramp then act like bumps. Applied at start (it isn't saved in the scene).")]
         public float colliderContactOffset = 0.002f;
+
+        [Header("Flag")]
+        [Tooltip("The flag's art: everything drawn under this object fades out on a player's own screen while their ball is near the cup (the manager's Flag Hide Distance), so it doesn't block the last putt. Put your own flag art under it. Empty: the flag never hides.")]
+        public GameObject flag;
+        [Tooltip("A see-through material the flag's art fades through, drawn in each part's vertex colours. Empty: the flag hides and shows at once, without fading.")]
+        public Material flagFadeMaterial;
+
+        /// <summary>
+        /// How deep the cup is, metres: a regulation cup's 4 in. A sunk ball drops to its bottom,
+        /// and the package's cup art (Cup Hole) draws a cup this deep. Only a look: the cup's play
+        /// is its radius.
+        /// </summary>
+        public const float CupDepth = 0.1016f;
 
         [HideInInspector] public GolfCourse course;
         [HideInInspector] public int holeIndex;
@@ -79,6 +95,134 @@ namespace Compatible.MiniGolf
                 if (ContainsPoint(c, point)) return true;
             }
             return false;
+        }
+
+        // ---- The flag --------------------------------------------------------
+
+        /// <summary>The world's flag hide distance when a manager is new, metres.</summary>
+        public const float DefaultFlagHideDistance = 1.5f;
+
+        /// <summary>
+        /// Whether a hole's flag is hidden on a player's screen: while their own ball (its centre)
+        /// is within the hide distance of the cup, until the hole is finished. A distance of 0 (or
+        /// less) never hides it.
+        /// </summary>
+        public static bool HidesFlag(Vector3 ballCentre, Vector3 cupCentre, float hideDistance, bool holeFinished)
+        {
+            if (holeFinished || hideDistance <= 0f) return false;
+            return (ballCentre - cupCentre).sqrMagnitude <= hideDistance * hideDistance;
+        }
+
+        /// <summary>Seconds the flag takes to fade all the way out or in.</summary>
+        public const float FlagFadeSeconds = 0.3f;
+
+        /// <summary>How much of the flag shows (1 all, 0 none) after fading toward hidden or shown for this many seconds.</summary>
+        public static float FadedFlag(float showing, bool hidden, float seconds)
+        {
+            return Mathf.MoveTowards(showing, hidden ? 0f : 1f, seconds / FlagFadeSeconds);
+        }
+
+        // The flag on this player's screen only; nothing here is synced. While it is fully shown its
+        // parts draw with their own materials (so a hole's still art keeps batching), while it fades
+        // with the see-through fade material, and once it is hidden they are switched off. The fade
+        // steps on delayed frames only while it runs: the hole has no per-frame work.
+        private bool flagHidden;
+        private float flagShowing = 1f;
+        private int flagLook = FlagLookOwn;
+        private bool flagStepQueued;
+        // The flag's parts (renderers switched on when it was first hidden), their own materials, and
+        // the fade material in as many slots, gathered the first time it hides.
+        private Renderer[] flagParts;
+        private Material[][] flagOwnMaterials;
+        private Material[][] flagFadeMaterials;
+        private MaterialPropertyBlock flagBlock;
+
+        private const int FlagLookOwn = 0;
+        private const int FlagLookFading = 1;
+        private const int FlagLookOff = 2;
+
+        /// <summary>The local ball: fade this hole's flag out (false) or back in (true) on this player's screen.</summary>
+        public void SetFlagShown(bool shown)
+        {
+            if (flag == null || flagHidden != shown) return;
+            flagHidden = !shown;
+            if (flagFadeMaterial == null)
+            {
+                StepFlagFade(FlagFadeSeconds);   // no fade: all the way at once
+                return;
+            }
+            if (flagStepQueued) return;
+            flagStepQueued = true;
+            SendCustomEventDelayedFrames(nameof(_StepFlagFade), 1);
+        }
+
+        /// <summary>Whether the flag is hidden, or fading out, on this player's screen.</summary>
+        public bool IsFlagHidden() { return flagHidden; }
+
+        /// <summary>One frame of the fade; queues the next while it isn't done.</summary>
+        public void _StepFlagFade()
+        {
+            flagStepQueued = false;
+            if (flag == null) return;   // the flag was removed mid-fade: nothing left to fade
+            StepFlagFade(Time.deltaTime);
+            if (flagShowing == (flagHidden ? 0f : 1f)) return;
+            flagStepQueued = true;
+            SendCustomEventDelayedFrames(nameof(_StepFlagFade), 1);
+        }
+
+        /// <summary>Fade the flag this many seconds further toward where it is heading.</summary>
+        public void StepFlagFade(float seconds)
+        {
+            if (flag == null) return;
+            flagShowing = FadedFlag(flagShowing, flagHidden, flagFadeMaterial != null ? seconds : FlagFadeSeconds);
+            GatherFlagParts();
+            int look = flagShowing >= 1f ? FlagLookOwn : flagShowing <= 0f ? FlagLookOff : FlagLookFading;
+            if (look != flagLook)
+            {
+                flagLook = look;
+                flagBlock.Clear();
+                for (int i = 0; i < flagParts.Length; i++)
+                {
+                    Renderer r = flagParts[i];
+                    if (r == null) continue;
+                    r.sharedMaterials = look == FlagLookFading ? flagFadeMaterials[i] : flagOwnMaterials[i];
+                    r.SetPropertyBlock(flagBlock);
+                    r.enabled = look != FlagLookOff;
+                }
+            }
+            if (look != FlagLookFading) return;
+            flagBlock.SetColor("_Color", new Color(1f, 1f, 1f, flagShowing));
+            foreach (Renderer r in flagParts)
+            {
+                if (r != null) r.SetPropertyBlock(flagBlock);
+            }
+        }
+
+        private void GatherFlagParts()
+        {
+            if (flagParts != null) return;
+            flagBlock = new MaterialPropertyBlock();
+            Renderer[] all = flag.GetComponentsInChildren<Renderer>(true);
+            int count = 0;
+            foreach (Renderer r in all)
+            {
+                if (r.enabled) count++;
+            }
+            flagParts = new Renderer[count];
+            flagOwnMaterials = new Material[count][];
+            flagFadeMaterials = new Material[count][];
+            int n = 0;
+            foreach (Renderer r in all)
+            {
+                if (!r.enabled) continue;
+                flagParts[n] = r;
+                Material[] own = r.sharedMaterials;
+                Material[] fading = new Material[own.Length];
+                for (int s = 0; s < fading.Length; s++) fading[s] = flagFadeMaterial;
+                flagOwnMaterials[n] = own;
+                flagFadeMaterials[n] = fading;
+                n++;
+            }
         }
 
         /// <summary>True when a ball centre is over the cup opening.</summary>

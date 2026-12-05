@@ -19,14 +19,23 @@ namespace Compatible.MiniGolf.Editor
         public const string UdonAsmdefPath = PackageRoot + "/Runtime/Compatible.MiniGolf.Runtime.U#.asset";
         public const string ScriptsFolder = PackageRoot + "/Runtime/Scripts";
         public const string ProgramsFolder = PackageRoot + "/Runtime/Programs";
-        public const string BallLayerName = "MiniGolfBall";
+        public const string BallLayerName = GolfBall.BallLayerName;
+
+        /// <summary>
+        /// VRChat's Walkthrough layer: players walk through what is on it, everything else collides
+        /// with it. Walls and bumpers go on it (#66), so players never stand on them; the ball still
+        /// bounces off them.
+        /// </summary>
+        public const int WalkthroughLayer = 17;
+        /// <summary>VRChat's layers for other players and the local player.</summary>
+        public const int PlayerLayer = 9, PlayerLocalLayer = 10;
 
         // VRChat's reserved layers the ball must never collide with.
         private static readonly int[] BallIgnores =
         {
             5,  // UI
-            9,  // Player
-            10, // PlayerLocal
+            PlayerLayer,
+            PlayerLocalLayer,
             12, // UiMenu
             13, // Pickup (the putter is a trigger anyway)
             14, // PickupNoEnvironment
@@ -40,6 +49,18 @@ namespace Compatible.MiniGolf.Editor
         /// </summary>
         public static List<string> PendingProjectChanges()
         {
+            List<string> changes = RequiredProjectChanges();
+            if (BallsMissWalls()) changes.Add("Sets the collision matrix so that balls hit walls and bumpers (VRChat's Walkthrough layer).");
+            return changes;
+        }
+
+        /// <summary>
+        /// The changes in <see cref="PendingProjectChanges"/> the game has needed since before 1.0,
+        /// without which it can't play. (Balls hitting the Walkthrough layer came with 1.0's walls
+        /// moving there, so a project without it still uploads: ADR 0009.)
+        /// </summary>
+        public static List<string> RequiredProjectChanges()
+        {
             var changes = new List<string>();
             int layer = LayerMask.NameToLayer(BallLayerName);
             if (layer < 0) changes.Add("Adds the '" + BallLayerName + "' layer for the balls (in the first free user layer).");
@@ -48,6 +69,13 @@ namespace Compatible.MiniGolf.Editor
             if (AssetDatabase.LoadAssetAtPath<UdonSharpAssemblyDefinition>(UdonAsmdefPath) == null || MissingProgramAssets())
                 changes.Add("Creates the Udon programs for the package's scripts.");
             return changes;
+        }
+
+        /// <summary>Whether this project's balls pass through the Walkthrough layer, and so through walls and bumpers.</summary>
+        public static bool BallsMissWalls()
+        {
+            int layer = LayerMask.NameToLayer(BallLayerName);
+            return layer >= 0 && Physics.GetIgnoreLayerCollision(layer, WalkthroughLayer);
         }
 
         /// <summary>Make every project-wide change the game needs. Returns the ball layer, or -1.</summary>
@@ -153,6 +181,7 @@ namespace Compatible.MiniGolf.Editor
                     Physics.IgnoreLayerCollision(layer, other, true);
                 }
                 Physics.IgnoreLayerCollision(layer, layer, true);  // balls never hit each other
+                Physics.IgnoreLayerCollision(layer, WalkthroughLayer, false);  // but do hit walls and bumpers
             }
             return layer;
         }

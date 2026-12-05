@@ -59,17 +59,45 @@ namespace Compatible.MiniGolf.Editor
             return box;
         }
 
-        /// <summary>Drop the hole's tee and cup onto the surface below each of them.</summary>
+        /// <summary>
+        /// Drop the hole's tee and cup onto the surface below each of them. A cup on a piece made
+        /// for one (the Dished Cup) goes to the piece's cup spot, the centre of its dish.
+        /// </summary>
         public static void SnapToSurface(GolfHole hole)
         {
             if (hole.tee != null) SnapToSurface(hole.tee);
-            if (hole.cup != null) SnapToSurface(hole.cup);
+            if (hole.cup != null) SnapToCup(hole.cup);
         }
 
         /// <summary>Move a marker onto the surface below it (or just above it). False when there is none.</summary>
         public static bool SnapToSurface(Transform marker)
         {
             if (!SurfaceBelow(marker.position, SnapSearchHeight, out Vector3 surface)) return false;
+            return MoveTo(marker, surface);
+        }
+
+        /// <summary>
+        /// Move a cup onto the surface below it, or, when that surface is a piece with a cup spot,
+        /// onto the spot. False when there is no surface.
+        /// </summary>
+        private static bool SnapToCup(Transform cup)
+        {
+            if (!SurfaceBelow(cup.position, SnapSearchHeight, out Vector3 surface, out Collider hit)) return false;
+            Transform spot = CupSpotOf(hit);
+            return MoveTo(cup, spot != null ? spot.position : surface);
+        }
+
+        /// <summary>The cup spot of the piece a collider is part of (its own object or the piece's root), or null.</summary>
+        private static Transform CupSpotOf(Collider surface)
+        {
+            Transform own = surface.transform;
+            Transform spot = own.Find(MiniGolfPrefabs.Pieces.CupSpot);
+            if (spot == null && own.parent != null) spot = own.parent.Find(MiniGolfPrefabs.Pieces.CupSpot);
+            return spot;
+        }
+
+        private static bool MoveTo(Transform marker, Vector3 surface)
+        {
             if (marker.position == surface) return true;
             Undo.RecordObject(marker, "Snap to surface");
             marker.position = surface;
@@ -92,6 +120,12 @@ namespace Compatible.MiniGolf.Editor
         /// </summary>
         public static bool SurfaceBelow(Vector3 point, float searchFrom, out Vector3 surface, float searchDepth = 50f)
         {
+            return SurfaceBelow(point, searchFrom, out surface, out Collider _, searchDepth);
+        }
+
+        /// <summary>The first solid surface below a point (see above), and the collider it is on (null when there is none).</summary>
+        private static bool SurfaceBelow(Vector3 point, float searchFrom, out Vector3 surface, out Collider collider, float searchDepth = 50f)
+        {
             Physics.SyncTransforms();   // newly placed colliders aren't raycastable until synced
             int mask = ~(1 << IgnoreRaycastLayer);
             int ballLayer = LayerMask.NameToLayer(MiniGolfSetup.BallLayerName);
@@ -99,9 +133,11 @@ namespace Compatible.MiniGolf.Editor
             if (Physics.Raycast(point + Vector3.up * searchFrom, Vector3.down, out RaycastHit hit, searchFrom + searchDepth, mask, QueryTriggerInteraction.Ignore))
             {
                 surface = hit.point;
+                collider = hit.collider;
                 return true;
             }
             surface = point;
+            collider = null;
             return false;
         }
     }

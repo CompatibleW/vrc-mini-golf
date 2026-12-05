@@ -6,8 +6,9 @@ using UnityEngine;
 namespace Compatible.MiniGolf.Editor
 {
     /// <summary>
-    /// The validator's results: every issue with its stable name, a Select button for the object at
-    /// fault and, where the problem has one right fix, a Fix button.
+    /// The validator's results: every issue with its stable name (a link to its entry in the
+    /// Validator reference), a Select button for the object at fault and, where the problem has
+    /// one right fix, a Fix button.
     /// </summary>
     public class MiniGolfValidatorWindow : EditorWindow
     {
@@ -75,7 +76,8 @@ namespace Compatible.MiniGolf.Editor
                     GUILayout.Label(icon, GUILayout.Width(36), GUILayout.Height(36));
                     using (new EditorGUILayout.VerticalScope())
                     {
-                        EditorGUILayout.LabelField(issue.Name, EditorStyles.miniBoldLabel);
+                        if (EditorGUILayout.LinkButton(new GUIContent(issue.Name, "Open this issue's entry in the Validator reference.")))
+                            Application.OpenURL(MiniGolfDocs.ValidatorReferenceUrl(issue.Name));
                         EditorGUILayout.LabelField(issue.Message, message);
                     }
                     using (new EditorGUILayout.VerticalScope(GUILayout.Width(60)))

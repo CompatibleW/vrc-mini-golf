@@ -26,14 +26,18 @@ namespace Compatible.MiniGolf.Tests
         /// </summary>
         private static readonly HashSet<string> Queries = new HashSet<string>
         {
-            "GolfBall.IsAtRest", "GolfBall.IsSunk", "GolfBall.IsMovingNow", "GolfBall.GetCentre", "GolfBall.GetHole",
-            "GolfCourse.GetHoleCount", "GolfCourse.GetTotalPar",
-            "GolfManager.GetLocalKit",
+            "GolfBall.IsAtRest", "GolfBall.IsSunk", "GolfBall.IsMovingNow", "GolfBall.GetCentre", "GolfBall.GetHole", "GolfBall.WasPushed", "GolfBall.PlaysOutHere", "GolfBall.IsTrailDrawing",
+            "GolfCourse.GetHoleCount", "GolfCourse.GetTotalPar", "GolfHole.IsFlagHidden",
+            "GolfManager.GetLocalKit", "GolfManager.GetPressingHand", "GolfManager.ShowsOtherTrails",
             "GolfPlayerKit.GetOwnerName", "GolfPlayerKit.IsOwnerLocal", "GolfPlayerKit.GetCourse",
             "GolfPlayerKit.IsRoundActive", "GolfPlayerKit.IsHoleFinished", "GolfPlayerKit.GetHoleIndex",
             "GolfPlayerKit.GetStrokesThisHole", "GolfPlayerKit.GetCurrentHole", "GolfPlayerKit.GetHolesPlayed",
             "GolfPlayerKit.GetToPar", "GolfPlayerKit.GetTotal", "GolfPlayerKit.GetSettings",
-            "GolfPutter.GetLength", "GolfPutter.GetHeadScale", "GolfPutter.IsHeld",
+            "GolfPlayerKit.GetEasierPutting", "GolfPlayerKit.UsesEasierPutting",
+            "GolfPlayerKit.GetBallColour", "GolfPlayerKit.GetBallPattern", "GolfPlayerKit.GetHeadArt",
+            "GolfPlayerKit.GetSoundSet", "GolfPlayerKit.GetSoundFalloff",
+            "GolfPlayerKit.GetFitSecondsLeft", "GolfPlayerKit.GetFitResult", "GolfPlayerKit.GetFitPerEyeHeight",
+            "GolfPutter.GetLength", "GolfPutter.GetHeadScale", "GolfPutter.IsHeld", "GolfPutter.CurrentInput", "GolfPutter.GetHand", "GolfPutter.GetFitGripFromTop",
         };
 
         [Test]

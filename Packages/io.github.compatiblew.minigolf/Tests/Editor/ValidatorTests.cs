@@ -211,6 +211,50 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void A_ball_radius_left_from_an_older_ball_warns_and_the_Fix_matches_it_to_the_ball()
+        {
+            // A world built on the 48 mm ball keeps its play radius in the scene (ADR 0009),
+            // while the Player Kit prefab now gives it a 42.7 mm ball (#84).
+            kit.ball.radius = 0.024f;
+
+            string message = Fires(Names.BallRadiusMismatch, kit.ball).Message;
+            StringAssert.Contains("48 mm", message, "names the size it plays as");
+            StringAssert.Contains("42.7 mm", message, "and the size you see");
+            FixClears(Names.BallRadiusMismatch, kit.ball, error: false);
+            Assert.AreEqual(0.02135f, kit.ball.radius, 1e-6f, "the radius of the 42.7 mm ball you see");
+        }
+
+        [Test]
+        public void The_ball_radius_Fix_is_kept_in_the_scene()
+        {
+            kit.ball.radius = 0.024f;
+            PrefabUtility.RecordPrefabInstancePropertyModifications(kit.ball);   // as an older world saved it
+
+            Fires(Names.BallRadiusMismatch, kit.ball).Fix();
+
+            PropertyModification kept = PrefabUtility.GetPropertyModifications(kit.gameObject)
+                .Single(m => m.target == PrefabUtility.GetCorrespondingObjectFromSource(kit.ball) && m.propertyPath == nameof(GolfBall.radius));
+            Assert.AreEqual(0.02135f, float.Parse(kept.value, System.Globalization.CultureInfo.InvariantCulture), 1e-6f,
+                "the scene stores the new radius, so saving keeps it");
+        }
+
+        [Test]
+        public void A_ball_whose_radius_matches_it_is_left_alone()
+        {
+            CollectionAssert.IsEmpty(Issues(Names.BallRadiusMismatch), "Add to Scene's 42.7 mm ball");
+            Assert.AreEqual(0.02135f, kit.ball.radius, 1e-6f);
+        }
+
+        [Test]
+        public void A_ball_made_bigger_by_scaling_its_kit_warns_with_its_new_radius()
+        {
+            kit.transform.localScale = Vector3.one * 2f;   // an 85.4 mm ball
+
+            FixClears(Names.BallRadiusMismatch, kit.ball, error: false);
+            Assert.AreEqual(0.0427f, kit.ball.radius, 1e-6f);
+        }
+
+        [Test]
         public void A_kit_with_no_putter_is_given_the_putter_inside_it()
         {
             GolfPutter putter = kit.putter;
@@ -600,6 +644,68 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void A_hole_from_the_prefab_has_its_flag_set()
+        {
+            CollectionAssert.IsEmpty(Issues(Names.HoleWithoutFlag));
+            CollectionAssert.IsEmpty(Issues(Names.FlagArtOutsideFlag));
+        }
+
+        [Test]
+        public void A_hole_with_flag_art_but_no_Flag_set_is_a_warning_that_Fix_sets_it()
+        {
+            GameObject flag = hole.flag;
+            hole.flag = null;
+            hole.flagFadeMaterial = null;
+
+            FixClears(Names.HoleWithoutFlag, hole, error: false);
+            Assert.AreSame(flag, hole.flag);
+            Assert.AreSame(MiniGolfPrefabs.LoadMaterial("Flag Fade"), hole.flagFadeMaterial, "and it fades");
+        }
+
+        [Test]
+        public void A_hole_whose_flag_art_isnt_under_one_object_is_a_warning_with_no_Fix()
+        {
+            // A hole built by hand (or unpacked before 1.0): the pole and the flag side by side on the cup.
+            PrefabUtility.UnpackPrefabInstance(hole.gameObject, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+            GameObject flag = hole.flag;
+            foreach (Renderer part in flag.GetComponentsInChildren<Renderer>(true)) part.transform.SetParent(hole.cup, true);
+            Object.DestroyImmediate(flag);
+            hole.flag = null;
+
+            MiniGolfValidator.Issue issue = Fires(Names.HoleWithoutFlag, hole);
+            Assert.IsFalse(issue.IsError, "a warning: the hole still plays");
+            Assert.IsFalse(issue.HasFix, "which object is the flag is the creator's call");
+        }
+
+        [Test]
+        public void Flag_art_added_on_the_cup_beside_the_Flag_is_a_warning_with_no_Fix()
+        {
+            // A creator who replaced the flag before the Flag object existed put their art on the cup.
+            var banner = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            banner.name = "Castle Flag";
+            Object.DestroyImmediate(banner.GetComponent<Collider>());
+            banner.transform.SetParent(hole.cup, false);
+
+            MiniGolfValidator.Issue issue = Fires(Names.FlagArtOutsideFlag, hole);
+            Assert.IsFalse(issue.IsError);
+            Assert.IsFalse(issue.HasFix, "only the creator can move their art");
+            StringAssert.Contains("Castle Flag", issue.Message);
+
+            banner.transform.SetParent(hole.flag.transform, false);
+            CollectionAssert.IsEmpty(Issues(Names.FlagArtOutsideFlag), "under the Flag, it fades with it");
+        }
+
+        [Test]
+        public void A_hole_with_no_flag_art_needs_no_Flag()
+        {
+            PrefabUtility.UnpackPrefabInstance(hole.gameObject, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+            Object.DestroyImmediate(hole.flag);
+            hole.flag = null;
+
+            CollectionAssert.IsEmpty(Issues(Names.HoleWithoutFlag));
+        }
+
+        [Test]
         public void An_empty_bounds_slot_is_removed_by_the_Fix()
         {
             Collider bounds = hole.bounds[0];
@@ -666,6 +772,30 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void A_hole_ending_in_a_dished_cup_has_no_collider_without_a_surface()
+        {
+            // The Dished Cup in place of the End round the cup, inside the hole's bounds, with the cup
+            // snapped into its dish.
+            // Add to Scene's placeholder has an End round the tee and one round the cup, nearer it.
+            Transform end = hole.transform.Find("Pieces").Cast<Transform>().Where(t => t.name == MiniGolfPrefabs.Pieces.End)
+                .OrderBy(t => Vector3.Distance(t.position, hole.cup.position)).First();
+            GameObject dish = MiniGolfPrefabs.InstantiatePiece(MiniGolfPrefabs.Pieces.DishedCup, end.parent, "Add piece");
+            dish.transform.SetPositionAndRotation(end.position, end.rotation);
+            Object.DestroyImmediate(end.gameObject);
+            var bounds = (BoxCollider)hole.bounds[0];
+            bounds.size = new Vector3(4f, bounds.size.y, bounds.size.z + 4f);
+            GolfHoleTools.SnapToSurface(hole);
+
+            Assert.That(Vector3.Distance(hole.cup.position, dish.transform.Find(MiniGolfPrefabs.Pieces.CupSpot).position), Is.LessThan(1e-4f), "the cup in the dish");
+            foreach (string name in new[] { Names.ColliderWithoutSurface, Names.WallBlocksPlayers, Names.CupAboveSurface, Names.NoSurfaceUnderCup, Names.CupOutOfBounds })
+                CollectionAssert.IsEmpty(Issues(name), name);
+            // And the validator did look at it: a dish whose green had no surface would be reported.
+            Collider green = dish.transform.Find("Green").GetComponent<Collider>();
+            green.sharedMaterial = null;
+            Fires(Names.ColliderWithoutSurface, green);
+        }
+
+        [Test]
         public void Triggers_and_colliders_outside_every_hole_need_no_surface()
         {
             BoxOnTheGreen("Trigger").isTrigger = true;
@@ -688,6 +818,153 @@ namespace Compatible.MiniGolf.Tests
         public void A_collider_with_no_surface_doesnt_block_the_build()
         {
             BoxOnTheGreen("Dead Rail");
+
+            Assert.IsTrue(Build(acceptFix: false));
+            Assert.AreEqual(0, offers + blocks);
+        }
+
+        // ---- Walls and bumpers players walk through (#66) --------------------------------------
+
+        [TestCase("Wall")]
+        [TestCase("Bumper")]
+        public void A_wall_or_bumper_players_would_bump_into_is_moved_to_the_Walkthrough_layer_by_the_Fix(string surface)
+        {
+            Collider rail = BoxOnTheGreen("Rail");   // on Default, as a creator's own geometry is
+            rail.sharedMaterial = MiniGolfPrefabs.LoadSurface(surface);
+
+            FixClears(Names.WallBlocksPlayers, rail, error: false);
+            Assert.AreEqual(LayerMask.NameToLayer("Walkthrough"), rail.gameObject.layer);
+            Assert.AreSame(MiniGolfPrefabs.LoadSurface(surface), rail.sharedMaterial, "the ball still bounces off it the same");
+        }
+
+        [Test]
+        public void A_piece_whose_walls_players_bump_into_is_fixed_by_the_Fix()
+        {
+            GameObject walls = hole.GetComponentsInChildren<Transform>(true).First(t => t.name == "Walls").gameObject;
+            walls.layer = 0;   // an override, or a beta.1 piece that was unpacked
+            MiniGolfPrefabs.RecordOverride(walls);
+
+            FixClears(Names.WallBlocksPlayers, walls.GetComponent<Collider>(), error: false);
+            Assert.AreEqual(LayerMask.NameToLayer("Walkthrough"), walls.layer);
+        }
+
+        [Test]
+        public void A_green_or_a_wall_players_already_walk_through_is_fine()
+        {
+            BoxOnTheGreen("Step").sharedMaterial = MiniGolfPrefabs.LoadSurface("Green");   // players walk on greens
+            Collider rail = BoxOnTheGreen("Rail");
+            rail.sharedMaterial = MiniGolfPrefabs.LoadSurface("Wall");
+            rail.gameObject.layer = LayerMask.NameToLayer("Walkthrough");
+
+            CollectionAssert.IsEmpty(Issues(Names.WallBlocksPlayers));
+        }
+
+        // ---- Moving pieces' timing kept in the scene (#107) ---------------------------------------
+
+        /// <summary>A moving piece in the hole as a world built before #107 has it: its timing read from the package's prefab.</summary>
+        private GolfMovingPiece OlderMovingPiece(string piece)
+        {
+            var go = (GameObject)PrefabUtility.InstantiatePrefab(MiniGolfPrefabs.LoadPiece(piece), hole.transform.Find("Pieces"));
+            return go.GetComponent<GolfMovingPiece>();
+        }
+
+        [Test]
+        public void A_moving_piece_whose_timing_isnt_kept_in_the_scene_warns_and_the_Fix_keeps_it_as_it_is()
+        {
+            GolfMovingPiece windmill = OlderMovingPiece(MiniGolfPrefabs.Pieces.Windmill);
+            windmill.phaseOffset = 0.4f;   // the creator timed it, so only its period is read from the prefab
+            MiniGolfPrefabs.RecordOverride(windmill);
+            float period = windmill.period;
+
+            FixClears(Names.PieceTimingNotKept, windmill, error: false);
+
+            Assert.AreEqual(period, windmill.period, "no change to its timing");
+            Assert.AreEqual(0.4f, windmill.phaseOffset);
+            CollectionAssert.IsSubsetOf(new[] { nameof(GolfMovingPiece.period), nameof(GolfMovingPiece.phaseOffset) }, InstallerTests.KeptInScene(windmill));
+        }
+
+        [Test]
+        public void Each_moving_piece_whose_timing_isnt_kept_warns()
+        {
+            GolfMovingPiece windmill = OlderMovingPiece(MiniGolfPrefabs.Pieces.Windmill);
+            GolfMovingPiece slider = OlderMovingPiece(MiniGolfPrefabs.Pieces.Slider);
+
+            CollectionAssert.AreEquivalent(new Object[] { windmill, slider }, Issues(Names.PieceTimingNotKept).Select(i => i.Target));
+        }
+
+        [Test]
+        public void The_moving_piece_timing_Fix_is_one_undo_step()
+        {
+            GolfMovingPiece windmill = OlderMovingPiece(MiniGolfPrefabs.Pieces.Windmill);
+            Undo.IncrementCurrentGroup();
+
+            Fires(Names.PieceTimingNotKept, windmill).Fix();
+            Undo.PerformUndo();
+
+            Fires(Names.PieceTimingNotKept, windmill);
+        }
+
+        [Test]
+        public void A_moving_piece_placed_by_the_package_or_unpacked_is_left_alone()
+        {
+            MiniGolfPrefabs.InstantiatePiece(MiniGolfPrefabs.Pieces.Slider, hole.transform.Find("Pieces"), "Test");
+            GolfMovingPiece unpacked = OlderMovingPiece(MiniGolfPrefabs.Pieces.Windmill);
+            PrefabUtility.UnpackPrefabInstance(unpacked.gameObject, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+
+            CollectionAssert.IsEmpty(Issues(Names.PieceTimingNotKept));
+        }
+
+        [Test]
+        public void A_moving_piece_timed_in_the_creators_own_prefab_is_left_alone_and_one_that_isnt_warns()
+        {
+            string timed = AssetDatabase.GenerateUniqueAssetPath("Assets/Timed Windmill.prefab");
+            string untimed = AssetDatabase.GenerateUniqueAssetPath("Assets/Untimed Windmill.prefab");
+            try
+            {
+                // Two variants of the Windmill made by a creator: one sets its own timing, one doesn't.
+                GolfMovingPiece made = OlderMovingPiece(MiniGolfPrefabs.Pieces.Windmill);
+                PrefabUtility.SaveAsPrefabAsset(made.gameObject, untimed);
+                made.period = 8f;
+                made.phaseOffset = 0.5f;
+                MiniGolfPrefabs.RecordOverride(made);
+                PrefabUtility.SaveAsPrefabAsset(made.gameObject, timed);
+                Object.DestroyImmediate(made.gameObject);
+
+                var own = (GameObject)PrefabUtility.InstantiatePrefab(AssetDatabase.LoadAssetAtPath<GameObject>(timed), hole.transform);
+                var other = (GameObject)PrefabUtility.InstantiatePrefab(AssetDatabase.LoadAssetAtPath<GameObject>(untimed), hole.transform);
+
+                FixClears(Names.PieceTimingNotKept, other.GetComponent<GolfMovingPiece>(), error: false);
+                Assert.AreEqual(8f, own.GetComponent<GolfMovingPiece>().period, "the creator's own timing");
+                CollectionAssert.DoesNotContain(InstallerTests.KeptInScene(own.GetComponent<GolfMovingPiece>()), nameof(GolfMovingPiece.period), "their prefab still times it");
+            }
+            finally
+            {
+                AssetDatabase.DeleteAsset(timed);
+                AssetDatabase.DeleteAsset(untimed);
+            }
+        }
+
+        [Test]
+        public void Balls_that_miss_walls_and_bumpers_are_a_warning_with_a_Fix_that_never_blocks_an_update()
+        {
+            int ball = LayerMask.NameToLayer(MiniGolfSetup.BallLayerName), walkthrough = LayerMask.NameToLayer("Walkthrough");
+            Physics.IgnoreLayerCollision(ball, walkthrough, true);   // a project set up before walls moved to Walkthrough
+            try
+            {
+                CollectionAssert.IsEmpty(Issues(Names.ProjectNotSetUp), "not an error: a project set up before 1.0 still uploads");
+                FixClears(Names.BallMissesWalls, null, error: false);
+                Assert.IsFalse(Physics.GetIgnoreLayerCollision(ball, walkthrough));
+            }
+            finally
+            {
+                Physics.IgnoreLayerCollision(ball, walkthrough, false);
+            }
+        }
+
+        [Test]
+        public void A_wall_players_bump_into_doesnt_block_the_build()
+        {
+            BoxOnTheGreen("Rail").sharedMaterial = MiniGolfPrefabs.LoadSurface("Wall");
 
             Assert.IsTrue(Build(acceptFix: false));
             Assert.AreEqual(0, offers + blocks);

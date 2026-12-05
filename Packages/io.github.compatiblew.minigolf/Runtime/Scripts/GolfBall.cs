@@ -1,5 +1,6 @@
 using UdonSharp;
 using UnityEngine;
+using VRC.SDKBase;
 
 namespace Compatible.MiniGolf
 {
@@ -12,15 +13,19 @@ namespace Compatible.MiniGolf
     /// Everywhere else it is a puppet: it replays putts the same way but
     /// reports nothing except "came to rest", so the kit can correct drift.
     /// </summary>
+    [HelpURL("https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/Documentation~/replacing-art.md#the-ball")]
     [UdonBehaviourSyncMode(BehaviourSyncMode.None)]
     [RequireComponent(typeof(Rigidbody))]
     public class GolfBall : UdonSharpBehaviour
     {
+        [Tooltip("The Player Kit this ball belongs to.")]
         public GolfPlayerKit kit;
-        [Tooltip("Must match the SphereCollider radius (world scale).")]
+        [Tooltip("The ball's play radius, metres (0.02135 for the regulation 42.7 mm ball). Must match the SphereCollider radius (world scale); the validator warns when it doesn't (ball-radius-mismatch).")]
         public float radius = DefaultBallRadius;
         [Tooltip("Renderer tinted with the player's colour (optional).")]
         public Renderer ballRenderer;
+        [Tooltip("Plays the ball's sounds (putt, wall hits, lip-out, cup drop), 3D at the ball (optional).")]
+        public AudioSource ballAudio;
 
         private GolfManager manager;
         private Rigidbody rb;
@@ -32,8 +37,8 @@ namespace Compatible.MiniGolf
         private bool isMoving;
         private bool isSunk;
         // Where the last putt was taken from (or where the ball was placed, before
-        // any putt). Penalties and Reset send the ball back here, so coming to rest
-        // must not move it.
+        // any putt, or where it rested before a moving piece pushed it). Penalties and
+        // Reset send the ball back here, so coming to rest must not move it.
         private Vector3 puttStartCentre;
 
         // The ball step's state and settings (StepBall), and the wall hits waiting for
@@ -43,15 +48,52 @@ namespace Compatible.MiniGolf
         private Vector3[] wallHits;
         private Collider ballCollider;
 
+        // A replay behind the owner's putt runs faster than real time until it catches up
+        // (ADR-0006): how far behind it still is, and how much faster the last step ran (PhysX
+        // moved the ball that much farther, so the velocity it hands back is that much faster).
+        private float behind;
+        private float lastReplaySpeed = 1f;
+
+        // A resting ball a moving piece woke to be pushed (_WakeToBePushed), where it was, and
+        // where the last putt was taken from before that (kept if the push never came).
+        private bool pushed;
+        private Vector3 wokeAt;
+        private Vector3 startBeforePush;
+
         // Sink animation
         private float sinkTimer;
         private Vector3 sinkFrom;
         private Vector3 sinkTo;
-        private const float SinkDuration = 0.3f;
+        /// <summary>Seconds a sunk ball takes to drop to the bottom of the cup.</summary>
+        public const float SinkDuration = 0.3f;
 
         private void Start()
         {
             EnsureInit();
+            UpdateTicking();
+        }
+
+        // ---- Per-frame work ------------------------------------------------
+        // Udon calls FixedUpdate and Update only on an enabled behaviour, so the ball switches
+        // itself off whenever it has nothing to do each frame: hidden, or waiting at rest (an idle
+        // kit's ball, or one waiting for its player's next putt). Every change of state below
+        // ends with UpdateTicking. Calls from the kit and the moving pieces still reach it.
+
+        /// <summary>
+        /// Whether a ball runs anything per frame: only while it rolls (the ball step) or drops
+        /// into the cup (sinkTime seconds after it went in).
+        /// </summary>
+        public static bool NeedsTick(bool active, bool moving, bool sunk, float sinkTime)
+        {
+            if (!active) return false;
+            if (sunk) return sinkTime < SinkDuration;
+            return moving;
+        }
+
+        private void UpdateTicking()
+        {
+            bool tick = NeedsTick(isActive, isMoving, isSunk, sinkTimer);
+            if (enabled != tick) enabled = tick;
         }
 
         private void EnsureInit()
@@ -84,8 +126,30 @@ namespace Compatible.MiniGolf
         public bool IsAtRest() { return isActive && !isMoving && !isSunk; }
         public bool IsSunk() { return isSunk; }
         public bool IsMovingNow() { return isActive && isMoving; }
+        /// <summary>The ball's last move was a moving piece pushing it, not a putt.</summary>
+        public bool WasPushed() { return pushed; }
         public Vector3 GetCentre() { return transform.position; }
         public GolfHole GetHole() { return hole; }
+
+        /// <summary>
+        /// Whether this client plays this ball out from where it is now (PlaysOut): its owner
+        /// always does; anyone else only within the world's replay distance of where they stand.
+        /// </summary>
+        public bool PlaysOutHere()
+        {
+            EnsureInit();
+            VRCPlayerApi viewer = Networking.LocalPlayer;
+            // Nobody to measure from (no manager, or no local player yet): play it out.
+            if (Manager() == null || viewer == null || !Utilities.IsValid(viewer)) return true;
+            return PlaysOut(!puppet, transform.position, viewer.GetPosition(), manager.replayDistance);
+        }
+
+        /// <summary>The world's manager, through the kit (it may be set after the ball started).</summary>
+        private GolfManager Manager()
+        {
+            if (manager == null && kit != null) manager = kit.manager;
+            return manager;
+        }
 
         // ---- Setup ---------------------------------------------------------
 
@@ -95,14 +159,134 @@ namespace Compatible.MiniGolf
         {
             hole = value;
             settings = null;
+            holeFinished = false;
+            UpdateFlag();
         }
 
-        /// <summary>Give each player's ball its own colour, from their player id.</summary>
-        public void SetColour(int playerId)
+        private MaterialPropertyBlock lookBlock;
+
+        /// <summary>Show the player's look: their colour, and their pattern's mask (null for Plain, the ball's own art).</summary>
+        public void SetLook(Color colour, Texture pattern)
         {
             if (ballRenderer == null) return;
-            float hue = (playerId * 0.618034f) % 1f;
-            ballRenderer.material.color = Color.HSVToRGB(hue, 0.45f, 1f);
+            if (lookBlock == null) lookBlock = new MaterialPropertyBlock();
+            ApplyLook(ballRenderer, lookBlock, colour, pattern);
+        }
+
+        /// <summary>
+        /// Show a look on ball art through per-instance properties, so every ball keeps sharing
+        /// one material: the colour tints it, and a pattern's mask replaces its texture.
+        /// </summary>
+        public static void ApplyLook(Renderer art, MaterialPropertyBlock block, Color colour, Texture pattern)
+        {
+            if (art == null || block == null) return;
+            block.Clear();
+            block.SetColor("_Color", colour);
+            if (pattern != null) block.SetTexture("_MainTex", pattern);
+            art.SetPropertyBlock(block);
+        }
+
+        // ---- Trail ---------------------------------------------------------
+        // The chosen trail's art is copied under the ball once and kept for when the player picks
+        // it again. It draws only while the ball rolls here (ShowsTrail): switched on at each
+        // launch, off when the ball comes to rest or drops into the cup (what's drawn fades within
+        // the trail's time), and cleared when the ball jumps somewhere, so no streak crosses the course.
+
+        private GameObject[] trailSources = new GameObject[0];
+        private GameObject[] trailCopies = new GameObject[0];
+        // Each copy's own start and end colours as its art made them, before any player's colour.
+        private Color[] trailArtStartColours = new Color[0];
+        private Color[] trailArtEndColours = new Color[0];
+        private GameObject trailCopy;
+        private TrailRenderer trail;
+
+        /// <summary>Use this trail's art (null: No trail), in the player's colour unless the art sets its own.</summary>
+        public void SetTrail(GameObject art, Color colour)
+        {
+            StopTrail(true);
+            if (trailCopy != null) trailCopy.SetActive(false);
+            trailCopy = null;
+            trail = null;
+            if (art == null) return;
+
+            int i = GolfPutterHead.IndexOfArt(trailSources, art);
+            if (i < 0)
+            {
+                i = trailSources.Length;
+                GameObject copy = GolfPutterHead.CopyUnder(art, transform);
+                TrailRenderer t = copy.GetComponentInChildren<TrailRenderer>(true);
+                trailSources = GolfPutterHead.Appended(trailSources, art);
+                trailCopies = GolfPutterHead.Appended(trailCopies, copy);
+                trailArtStartColours = AppendedColour(trailArtStartColours, t != null ? t.startColor : Color.white);
+                trailArtEndColours = AppendedColour(trailArtEndColours, t != null ? t.endColor : Color.white);
+            }
+            trailCopy = trailCopies[i];
+            trailCopy.SetActive(true);
+            trail = trailCopy.GetComponentInChildren<TrailRenderer>(true);
+            if (trail == null) return;
+            // Only a change is written: setting a colour would flatten a trail's own gradient (Rainbow's).
+            Color[] colours = TrailColours(trailArtStartColours[i], trailArtEndColours[i], colour);
+            if (trail.startColor != colours[0]) trail.startColor = colours[0];
+            if (trail.endColor != colours[1]) trail.endColor = colours[1];
+            StopTrail(true);
+        }
+
+        private static Color[] AppendedColour(Color[] list, Color item)
+        {
+            Color[] longer = new Color[list.Length + 1];
+            for (int i = 0; i < list.Length; i++) longer[i] = list[i];
+            longer[list.Length] = item;
+            return longer;
+        }
+
+        /// <summary>The ball starts to roll here: draw the trail if the rules say so (ShowsTrail).</summary>
+        private void StartTrail()
+        {
+            if (trail == null) return;
+            bool showOthers = Manager() == null || manager.ShowsOtherTrails();
+            trail.emitting = ShowsTrail(!puppet, showOthers, true);
+        }
+
+        /// <summary>Stop drawing the trail; a jump (clear) also wipes what was drawn.</summary>
+        private void StopTrail(bool clear)
+        {
+            if (trail == null) return;
+            trail.emitting = false;
+            if (clear) trail.Clear();
+        }
+
+        /// <summary>Whether the ball's trail is drawing now (for tests and checks).</summary>
+        public bool IsTrailDrawing()
+        {
+            return trail != null && trail.emitting;
+        }
+
+        // ---- The flag ------------------------------------------------------
+        // The player's own ball fades its hole's flag out on their screen while it is near the cup
+        // (GolfHole.HidesFlag), and back in when it leaves, the hole is finished or the ball is
+        // hidden; other players' balls never touch it, and nothing is synced. Checked each step while
+        // the ball rolls and whenever it is placed, comes to rest, drops in or is hidden.
+
+        private GolfHole flagHiddenAt;
+        private bool holeFinished;
+
+        /// <summary>The kit: this hole is finished (sunk, capped at max strokes or skipped), so its flag shows again.</summary>
+        public void _HoleFinished()
+        {
+            holeFinished = true;
+            UpdateFlag();
+        }
+
+        private void UpdateFlag()
+        {
+            GolfHole hides = null;
+            if (!puppet && isActive && hole != null && hole.cup != null && Manager() != null
+                && GolfHole.HidesFlag(transform.position, hole.cup.position, manager.flagHideDistance, holeFinished || isSunk))
+                hides = hole;
+            if (hides == flagHiddenAt) return;
+            if (flagHiddenAt != null) flagHiddenAt.SetFlagShown(true);
+            flagHiddenAt = hides;
+            if (hides != null) hides.SetFlagShown(false);
         }
 
         // ---- Commands ------------------------------------------------------
@@ -116,7 +300,8 @@ namespace Compatible.MiniGolf
 
         /// <summary>
         /// Return to where the last putt was taken from, or to where the ball was
-        /// placed (the tee, or a resumed rest spot) if there has been no putt since.
+        /// placed (the tee, or a resumed rest spot) if there has been no putt since, or to
+        /// where it rested before a moving piece pushed it.
         /// </summary>
         public void _ReturnToLastRest()
         {
@@ -126,7 +311,8 @@ namespace Compatible.MiniGolf
         /// <summary>Remote correction: rest exactly where the owner says.</summary>
         public void SnapTo(Vector3 centre)
         {
-            PlaceCentreAt(centre);
+            // A replay that ends a hair from the owner's rest spot keeps its trail fading out.
+            PlaceAt(centre, JumpWipesTrail(transform.position, centre));
         }
 
         public void _Hide()
@@ -136,7 +322,10 @@ namespace Compatible.MiniGolf
             isMoving = false;
             isSunk = false;
             rb.isKinematic = true;
+            StopTrail(true);
             gameObject.SetActive(false);
+            UpdateTicking();
+            UpdateFlag();
         }
 
         /// <summary>Launch the ball. Only works while it is at rest.</summary>
@@ -145,28 +334,87 @@ namespace Compatible.MiniGolf
             if (!IsAtRest()) return false;
             EnsureInit();
             puttStartCentre = rb.position;
+            Launch(velocity);
+            // The owner's putt, or another player's replayed: everyone nearby hears it.
+            if (Manager() != null)
+            {
+                float strength = manager.PuttStrength(velocity);
+                PlaySound(GolfSoundSet.SoundPutt, GolfSoundSet.StrengthVolume(strength), GolfSoundSet.StrengthPitch(strength));
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Replay another player's putt, struck behindSeconds before it arrived here: it runs
+        /// faster than real time until it catches up, so it meets every moving piece at the same
+        /// point in its cycle as the owner's ball did (ADR-0006).
+        /// </summary>
+        public bool Replay(Vector3 velocity, float behindSeconds)
+        {
+            if (!Strike(velocity)) return false;
+            behind = Mathf.Max(0f, behindSeconds);
+            return true;
+        }
+
+        /// <summary>
+        /// A moving piece is about to reach this resting ball: let PhysX push it. It plays out
+        /// like a putt, and its owner reports where it comes to rest, with no stroke added. A
+        /// penalty on the way (pinned until stuck, knocked out of bounds or into a hazard) sends it
+        /// back to where it rested before the push, not to where the last putt was taken from.
+        /// Only where the ball plays out (PlaysOutHere).
+        /// </summary>
+        public void _WakeToBePushed()
+        {
+            // Beyond the replay distance another player's ball isn't pushed here either: it
+            // appears where its owner reports it came to rest (ADR-0008).
+            if (!IsAtRest() || !PlaysOutHere()) return;
+            EnsureInit();
+            wokeAt = rb.position;
+            startBeforePush = puttStartCentre;
+            puttStartCentre = wokeAt;
+            Launch(Vector3.zero);
+            pushed = true;
+        }
+
+        private void Launch(Vector3 velocity)
+        {
             rb.isKinematic = false;
             rb.WakeUp();
             rb.velocity = velocity;
             rb.angularVelocity = Vector3.zero;   // a real putt launches with almost no spin: it skids, then rolls
             isMoving = true;
+            pushed = false;
+            behind = 0f;
+            lastReplaySpeed = 1f;
             state = LaunchedBall(rb.position, velocity);
             settings = null;                     // pick up any change to the hole's or world's settings
             wallHits = Touch(Vector3.zero, 0f, ZoneInPlay);
-            return true;
+            StartTrail();
+            UpdateTicking();
         }
 
         public void PlaceCentreAt(Vector3 centre)
+        {
+            PlaceAt(centre, true);
+        }
+
+        /// <summary>Put the ball at rest here; a jump also wipes what its trail drew.</summary>
+        private void PlaceAt(Vector3 centre, bool jumped)
         {
             EnsureInit();
             gameObject.SetActive(true);
             isActive = true;
             isSunk = false;
             isMoving = false;
+            pushed = false;
+            behind = 0f;
             rb.isKinematic = true;
             transform.position = centre;
             rb.position = centre;
             puttStartCentre = centre;
+            StopTrail(jumped);
+            UpdateTicking();
+            UpdateFlag();
         }
 
         /// <summary>Remote: the owner says it went in; drop it into the cup.</summary>
@@ -190,25 +438,13 @@ namespace Compatible.MiniGolf
         private void FixedUpdate()
         {
             if (!isActive || isSunk || !isMoving) return;
-            if (manager == null && kit != null) manager = kit.manager;
-            if (manager == null) return;
+            if (Manager() == null) return;
             if (settings == null) settings = BuildSettings();
 
             // We decide when the ball rests, not PhysX (sleepThreshold isn't exposed to
             // Udon, and PhysX would otherwise freeze it below ~0.1 m/s).
             rb.WakeUp();
             Vector3 pos = rb.position;
-
-            // Ground and its normal (ramps tilt it), and the green's friction.
-            RaycastHit groundHit;
-            Vector3 groundNormal = Vector3.zero;
-            float groundFriction = DefaultSurfaceFriction;
-            if (Physics.Raycast(pos, Vector3.down, out groundHit, radius + 0.01f, groundMask, QueryTriggerInteraction.Ignore))
-            {
-                groundNormal = groundHit.normal;
-                PhysicMaterial m = groundHit.collider != null ? groundHit.collider.sharedMaterial : null;
-                if (m != null) groundFriction = m.dynamicFriction;
-            }
 
             int zone = ZoneInPlay;
             if (hole != null)
@@ -219,11 +455,22 @@ namespace Compatible.MiniGolf
                 else if (!hole.IsInBounds(pos)) zone = ZoneOutOfBounds;
             }
 
-            Vector3[] touch = WithGround(wallHits, groundNormal, groundFriction, zone);
+            // A replay still behind its putt plays this step faster than real time: PhysX moves the
+            // ball replaySpeed times as far, so the velocity goes over scaled up and comes back so.
+            // (A moving part, which runs at real time, pushes a catching-up ball at only its share;
+            // catching up takes a fraction of a second, before a putt reaches any piece.)
+            float dt = Time.fixedDeltaTime;
+            float replaySpeed = ReplaySpeed(behind, dt);
+            behind = StillBehind(behind, replaySpeed, dt);
+            Vector3 velocity = rb.velocity / lastReplaySpeed;
+
+            // The ground it touches (FindGround: a ramp tilts it, the loop turns it right round) and its friction.
+            Vector3[] touch = FindGround(wallHits, state, pos, radius, groundMask, zone);
             wallHits = Touch(Vector3.zero, 0f, ZoneInPlay);
-            state = StepBall(state, pos, rb.velocity, touch, settings, Time.fixedDeltaTime);
+            state = StepBall(state, pos, velocity, touch, settings, dt * replaySpeed);
 
             int events = BallEvents(state);
+            if ((events & (BallWallHit | BallLipOut | BallSunk)) != 0) PlayStepSounds(events, BallWallHitStrength(state));
             if ((events & BallSunk) != 0)
             {
                 StartSink();
@@ -245,8 +492,39 @@ namespace Compatible.MiniGolf
                 Settle();
                 return;
             }
-            rb.velocity = BallVelocity(state);
-            rb.angularVelocity = BallSpin(state);
+            rb.velocity = BallVelocity(state) * replaySpeed;
+            rb.angularVelocity = BallSpin(state) * replaySpeed;
+            lastReplaySpeed = replaySpeed;
+            UpdateFlag();
+        }
+
+        // ---- Sounds --------------------------------------------------------
+
+        /// <summary>The sounds of a step's events this client plays (GolfSoundSet.PlaysFromBall): an observer's replay never sounds the cup drop.</summary>
+        private void PlayStepSounds(int events, float wallSpeed)
+        {
+            int[] sounds = GolfSoundSet.BallStepSounds(events);
+            foreach (int sound in sounds)
+            {
+                if (!GolfSoundSet.PlaysFromBall(sound, !puppet)) continue;
+                if (sound == GolfSoundSet.SoundWallHit)
+                {
+                    if (!GolfSoundSet.WallHitHeard(wallSpeed)) continue;
+                    float strength = GolfSoundSet.WallHitStrength(wallSpeed);
+                    PlaySound(sound, GolfSoundSet.StrengthVolume(strength), GolfSoundSet.StrengthPitch(strength));
+                }
+                else PlaySound(sound, 1f, 1f);
+            }
+        }
+
+        /// <summary>Play a ball sound (a GolfSoundSet.Sound*) at the ball, with its course's sound set and falloff.</summary>
+        public void PlaySound(int sound, float volume, float pitch)
+        {
+            if (ballAudio == null || kit == null || Manager() == null) return;
+            GolfSoundSet set = kit.GetSoundSet();
+            if (set == null) return;
+            ballAudio.maxDistance = kit.GetSoundFalloff();
+            set.Play(ballAudio, sound, manager.LoudnessFor(volume), pitch);
         }
 
         /// <summary>This hole's and the world's settings, as StepBall takes them.</summary>
@@ -286,16 +564,16 @@ namespace Compatible.MiniGolf
         {
             if (!isActive || !isMoving || isSunk || rb.isKinematic) return;
             if (collision.contactCount == 0) return;
-            if (manager == null && kit != null) manager = kit.manager;
-            if (manager == null) return;
+            if (Manager() == null) return;
 
             ContactPoint contact = collision.GetContact(0);
             Vector3 n = contact.normal;
             if (Vector3.Dot(n, contact.point - rb.position) > 0f) n = -n;   // point from the wall to the ball
-            if (Mathf.Abs(n.y) > 0.7f) return;                               // floor or ramp, not a wall
+            if (IsGround(state, n)) return;                                  // floor, ramp or loop, not a wall
 
             float e = manager.defaultWallRestitution;
             float mu = manager.defaultWallFriction;
+            Vector3 wallVelocity = Vector3.zero;
             Collider other = collision.collider;
             if (other != null)
             {
@@ -305,8 +583,11 @@ namespace Compatible.MiniGolf
                     e = m.bounciness;
                     mu = m.dynamicFriction;
                 }
+                // A moving piece's part bounces the ball off as it moves.
+                GolfMovingPiece piece = other.GetComponentInParent<GolfMovingPiece>();
+                if (piece != null && piece.IsPart(other)) wallVelocity = piece.PartVelocityAt(contact.point);
             }
-            wallHits = AddWallHit(wallHits, n, e, mu);
+            wallHits = AddMovingWallHit(wallHits, n, e, mu, wallVelocity);
         }
 
         // ---- The ball step (ADR-0005; the spec's (#23) seam B) -------------
@@ -321,9 +602,18 @@ namespace Compatible.MiniGolf
         //   Only friction acts while it skids; rolling resistance starts once it rolls.
         //   The spin is capped (500 rad/s lets the ball roll up to 10.7 m/s).
         // - Rolling: one constant resistance, the green speed, along the surface, plus 5/7 of
-        //   gravity along a slope.
+        //   gravity along a slope. "The surface" is the ground it touches, found along that ground's
+        //   normal (FindGround), so it rolls up the loop's walls and across its ceiling, keeping its
+        //   speed round the curve (RoundTheCurve). The spec's one deviation from #13, #34.
         // - Walls: the rail's restitution; a gripping ball keeps ~0.69 of its sideways speed,
         //   a glancing one slips and loses μ·(1+e)·|vn| instead, whichever leaves more.
+        // - Rails: a ball that meets a rail side on, too gently to bounce, rolls along it, and
+        //   on along the next piece's rail as if there were no join (#69). Where two pieces' rails
+        //   meet, PhysX meets the ball with the next one's at a slight angle (each piece's wall
+        //   collider recedes near its joins) and pushes it off, back against its way. So while the
+        //   ball keeps to the line it met the rail on: PhysX's push off it is undone, and a wall
+        //   hit within ~10° of the rail is the rail carried on, not a bounce. A wall across its way
+        //   (a bank wedge, an end) bounces it as ever.
         // - Cup: a swept test. While the ball's centre is over the hole it drops if it is slower
         //   than k·(chord − r)·√(g/2r), which depends on how far off-centre its path crosses
         //   (it must fall its own radius before the far rim), so a ball that slows or stops over
@@ -336,6 +626,12 @@ namespace Compatible.MiniGolf
         // A step does not move the ball; PhysX does that with the velocity it returns.
 
         private const float Gravity = 9.81f;
+        /// <summary>A wall hit slower than this into the wall doesn't bounce: the ball rolls along it.</summary>
+        private const float WallSlide = 0.02f;
+        /// <summary>How far the ball's centre may get from the line it met a rail on and still roll along it.</summary>
+        private const float RailReach = 0.005f;
+        /// <summary>A wall hit within about 10° of the rail the ball rolls along is that rail, carried on by the next piece.</summary>
+        private const float RailJoinCos = 0.985f;
         /// <summary>Slip speed at the contact below which the ball counts as rolling.</summary>
         private const float RollingSlip = 0.01f;
 
@@ -353,6 +649,8 @@ namespace Compatible.MiniGolf
         public const float DefaultBallRadius = 0.02135f;
         /// <summary>Friction of a surface with no physic material: PhysX's default material.</summary>
         public const float DefaultSurfaceFriction = 0.6f;
+        /// <summary>The layer every ball is on, which the editor's setup creates.</summary>
+        public const string BallLayerName = "MiniGolfBall";
 
         // Ball state slots
         private const int StatePosition = 0;  // centre at this step (the start of the next swept cup test)
@@ -360,7 +658,10 @@ namespace Compatible.MiniGolf
         private const int StateSpin = 2;      // angular velocity, rad/s
         private const int StateTimers = 3;    // x: seconds slow, y: seconds moving, z: this pass over the cup (Cup*)
         private const int StateEvents = 4;    // x: events this step (Ball* flags), y: wall hit strength
-        private const int StateLength = 5;
+        private const int StateGround = 5;    // the normal of the ground it touched this step, zero in the air (GroundProbe)
+        private const int StateRail = 6;      // the normal of the rail it rolls along, zero when none (see Rails)
+        private const int StateRailAt = 7;    // its centre when it met that rail
+        private const int StateLength = 8;
 
         // A pass over the cup
         private const int CupClear = 0;       // not over it
@@ -382,9 +683,10 @@ namespace Compatible.MiniGolf
         public const int ZoneOutOfBounds = 2;
         private const int TouchGround = 0;    // ground normal, or zero in the air
         private const int TouchGreen = 1;     // x: ground friction, y: Zone*
-        private const int TouchWalls = 2;     // up to two wall hits since the last step, in the order they came:
-        private const int MaxWallHits = 2;    //   the normal (from the wall to the ball, zero = none), then (restitution, friction, 0)
-        private const int TouchLength = TouchWalls + 2 * MaxWallHits;
+        private const int TouchWalls = 2;     // up to two wall hits since the last step, in the order they came: the normal
+        private const int MaxWallHits = 2;    //   (from the wall to the ball, zero = none), (restitution, friction, 0), then
+        private const int WallHitLength = 3;  //   the wall's velocity where the ball met it (zero but for a moving part)
+        private const int TouchLength = TouchWalls + WallHitLength * MaxWallHits;
 
         // Hole and world settings slots
         public const int SettingGreenSpeed = 0;
@@ -462,13 +764,24 @@ namespace Compatible.MiniGolf
         /// </summary>
         public static Vector3[] AddWallHit(Vector3[] touch, Vector3 normal, float restitution, float friction)
         {
+            return AddMovingWallHit(touch, normal, restitution, friction, Vector3.zero);
+        }
+
+        /// <summary>
+        /// The same touch plus a hit from a moving piece's part, whose surface moved at wallVelocity
+        /// where the ball met it: the ball bounces off it the way it would off a still wall, seen
+        /// from the part.
+        /// </summary>
+        public static Vector3[] AddMovingWallHit(Vector3[] touch, Vector3 normal, float restitution, float friction, Vector3 wallVelocity)
+        {
             Vector3[] next = CopyTouch(touch);
             for (int i = 0; i < MaxWallHits; i++)
             {
-                int slot = TouchWalls + 2 * i;
+                int slot = TouchWalls + WallHitLength * i;
                 if (next[slot] != Vector3.zero) continue;
                 next[slot] = normal;
                 next[slot + 1] = new Vector3(restitution, friction, 0f);
+                next[slot + 2] = wallVelocity;
                 break;
             }
             return next;
@@ -479,6 +792,55 @@ namespace Compatible.MiniGolf
         public static int BallEvents(Vector3[] ball) { return (int)ball[StateEvents].x; }
         /// <summary>How fast the ball was moving into the wall it hit this step, m/s.</summary>
         public static float BallWallHitStrength(Vector3[] ball) { return ball[StateEvents].y; }
+
+        // ---- Ground ---------------------------------------------------------
+        //
+        // The ball is grounded on the surface it touches, not by a straight-down raycast (the spec's
+        // one deviation, #34): it looks for its ground along the normal of the ground it touched last
+        // step, so it stays grounded right round the loop, up its walls and across its ceiling. A putt
+        // or a ball in the air looks straight down. Everything it looks along comes from the ball's
+        // state, so a replay finds the same ground the owner's ball did (ADR-0001).
+
+        /// <summary>How far past the ball's surface it still counts as touching the ground.</summary>
+        public const float GroundReach = 0.01f;
+
+        /// <summary>Which way the ball looks for its ground next step: into the ground it touched this step, or down.</summary>
+        public static Vector3 GroundProbe(Vector3[] ball)
+        {
+            Vector3 n = ball[StateGround];
+            return n == Vector3.zero ? Vector3.down : -n;
+        }
+
+        /// <summary>
+        /// Whether something the ball meets, with this normal (from it to the ball), is ground rather
+        /// than a wall: it faces up (a floor, a ramp), or it faces the way the ground the ball rolls on
+        /// does (the loop's green, met afresh on its walls or ceiling).
+        /// </summary>
+        public static bool IsGround(Vector3[] ball, Vector3 normal)
+        {
+            return Mathf.Abs(normal.y) > 0.7f || Vector3.Dot(normal, ball[StateGround]) > 0.9f;
+        }
+
+        /// <summary>
+        /// The touch with the ground the ball at centre touches next step (see GroundProbe) and that
+        /// ground's friction, or with no ground if it touches none within GroundReach; mask is the
+        /// layers that can be ground. Not a rule but the gathering FixedUpdate does for StepBall: it
+        /// reads the scene, and lives here so the PhysX tests gather the ground exactly the same way.
+        /// </summary>
+        public static Vector3[] FindGround(Vector3[] touch, Vector3[] ball, Vector3 centre, float radius, int mask, int zone)
+        {
+            Vector3 probe = GroundProbe(ball);
+            RaycastHit hit;
+            bool found = Physics.Raycast(centre, probe, out hit, radius + GroundReach, mask, QueryTriggerInteraction.Ignore);
+            // Off the edge of a wall or ceiling it rolled on: the ground under it, if there is any.
+            if (!found && probe != Vector3.down)
+                found = Physics.Raycast(centre, Vector3.down, out hit, radius + GroundReach, mask, QueryTriggerInteraction.Ignore);
+            if (!found) return WithGround(touch, Vector3.zero, 0f, zone);
+            float friction = DefaultSurfaceFriction;
+            PhysicMaterial m = hit.collider != null ? hit.collider.sharedMaterial : null;
+            if (m != null) friction = m.dynamicFriction;
+            return WithGround(touch, hit.normal, friction, zone);
+        }
 
         /// <summary>
         /// One physics step. position and velocity are where PhysX has the ball now; the
@@ -498,22 +860,54 @@ namespace Compatible.MiniGolf
             float wallStrength = 0f;
             Vector3 v = velocity;
 
-            // Walls: bounce the speed the ball had going into each, one after the other.
+            // Walls: bounce the speed the ball had going into each, one after the other. A moving
+            // part bounces it the same way as seen from the part, so the ball goes with the part.
             Vector3 vIn = ball[StateVelocity];
+            // Rails: a ball rolling along one rolls on along the next piece's (see Rails).
+            Vector3 rail = ball[StateRail];
+            Vector3 railAt = ball[StateRailAt];
+            if (rail != Vector3.zero && Mathf.Abs(Vector3.Dot(position - railAt, rail)) > RailReach) rail = Vector3.zero;
+            if (rail != Vector3.zero)
+            {
+                float off = Vector3.Dot(v, rail) - Mathf.Max(0f, Vector3.Dot(vIn, rail));
+                if (off > 0f)
+                {
+                    // PhysX pushed it off the rail: it met the next piece's rail at the join. Undo
+                    // the push, off the rail and back along it (on the ground it rolls on).
+                    v -= off * rail;
+                    Vector3 ground = touch[TouchGround] != Vector3.zero ? touch[TouchGround] : Vector3.up;
+                    Vector3 along = Vector3.Cross(rail, ground).normalized;
+                    v += Vector3.Dot(vIn - v, along) * along;
+                }
+            }
             for (int i = 0; i < MaxWallHits; i++)
             {
-                Vector3 wn = touch[TouchWalls + 2 * i];
+                int slot = TouchWalls + WallHitLength * i;
+                Vector3 wn = touch[slot];
                 if (wn == Vector3.zero) break;
-                float vn = Vector3.Dot(vIn, wn);
-                if (vn >= -0.02f) continue;                     // not moving into it
-                float e = touch[TouchWalls + 2 * i + 1].x;
-                float mu = touch[TouchWalls + 2 * i + 1].y;
-                Vector3 vt = vIn - vn * wn;
+                Vector3 wallVelocity = touch[slot + 2];
+                bool still = wallVelocity == Vector3.zero;
+                if (still && rail != Vector3.zero && Vector3.Dot(wn, rail) > RailJoinCos && Vector3.Dot(vIn, rail) >= -WallSlide) continue;   // the rail, carried on
+                Vector3 vRel = vIn - wallVelocity;
+                float vn = Vector3.Dot(vRel, wn);
+                if (vn >= -WallSlide)
+                {
+                    // Not moving into it: rolling along it, if it's still and not moving away.
+                    if (still && vn <= WallSlide)
+                    {
+                        rail = wn;
+                        railAt = position;
+                    }
+                    continue;
+                }
+                float e = touch[slot + 1].x;
+                float mu = touch[slot + 1].y;
+                Vector3 vt = vRel - vn * wn;
                 float vtMag = vt.magnitude;
                 float keep = settings[SettingWallTangentKeep];
                 if (vtMag > 1e-4f) keep = Mathf.Max(keep, 1f - mu * (1f + e) * (-vn) / vtMag);
                 keep = Mathf.Clamp01(keep);
-                Vector3 vOut = vt * keep - e * vn * wn;
+                Vector3 vOut = wallVelocity + vt * keep - e * vn * wn;
                 vOut.y = Mathf.Min(vOut.y, vIn.y);              // walls never launch the ball upward
                 vIn = vOut;
                 v = vOut;
@@ -530,6 +924,7 @@ namespace Compatible.MiniGolf
             {
                 float vAlongN = Vector3.Dot(v, n);
                 Vector3 vt = v - vAlongN * n;
+                if ((events & BallWallHit) == 0) vt = RoundTheCurve(vt, ball[StateVelocity], w, ball[StateGround], n, r);
                 float gAlongN = Vector3.Dot(g, n);
                 Vector3 gt = g - gAlongN * n;
                 float load = Mathf.Max(0f, -gAlongN);          // g·cosθ
@@ -642,7 +1037,8 @@ namespace Compatible.MiniGolf
                 {
                     float cosT = grounded ? Mathf.Clamp(Vector3.Dot(n, Vector3.up), -1f, 1f) : 1f;
                     float sinT = Mathf.Sqrt(1f - cosT * cosT);
-                    bool canRestHere = (5f / 7f) * Gravity * sinT <= greenSpeed;
+                    // Never on a wall or ceiling (the loop's): only on ground below it, gentle enough to hold it.
+                    bool canRestHere = cosT > 0f && (5f / 7f) * Gravity * sinT <= greenSpeed;
                     if (grounded && canRestHere && speedOnGround < settings[SettingStopSpeed])
                     {
                         slowTime += dt;
@@ -666,6 +1062,9 @@ namespace Compatible.MiniGolf
             next[StateSpin] = w;
             next[StateTimers] = new Vector3(slowTime, moveTime, cupPass);
             next[StateEvents] = new Vector3(events, wallStrength, 0f);
+            next[StateGround] = n;
+            next[StateRail] = rail;
+            next[StateRailAt] = railAt;
             return next;
         }
 
@@ -679,6 +1078,28 @@ namespace Compatible.MiniGolf
             float chord = 2f * Mathf.Sqrt(Mathf.Max(0f, cupRadius * cupRadius - delta * delta));
             if (chord <= ballRadius) return 0f;
             return forgiveness * (chord - ballRadius) * Mathf.Sqrt(Gravity / (2f * ballRadius));
+        }
+
+        /// <summary>
+        /// A ball rolling into a green that curves up into its way (the loop, a ramp's foot) keeps its
+        /// speed round the curve. PhysX keeps it out of the green by stopping the part of its velocity
+        /// that goes into it, a little at each step, which would cost a fifth of its speed by the top
+        /// of the loop; the green does no work on the ball, so that part is turned along the green
+        /// instead: along this ground it keeps the speed it had along the last one. vt is its velocity
+        /// along the ground n now (from PhysX), handed what the last step gave PhysX, spin its spin
+        /// then, and lastGround the ground it touched then (zero in the air: it landed). Only a
+        /// rolling ball: a skidding one plays as it always has (the ramp's no-hop checks, #33, are
+        /// set on that). Over a crest or on the level nothing goes into the green, so nothing changes.
+        /// </summary>
+        private static Vector3 RoundTheCurve(Vector3 vt, Vector3 handed, Vector3 spin, Vector3 lastGround, Vector3 n, float r)
+        {
+            if (lastGround == Vector3.zero) return vt;
+            Vector3 along = handed - Vector3.Dot(handed, lastGround) * lastGround;   // what it had along the last ground
+            if ((along - r * Vector3.Cross(spin, lastGround)).magnitude > RollingSlip) return vt;
+            float had = along.magnitude, speed = vt.magnitude;
+            if (Vector3.Dot(along, n) > -1e-4f * had) return vt;
+            if (speed < 1e-4f || speed >= had) return vt;
+            return vt * (had / speed);
         }
 
         /// <summary>
@@ -708,12 +1129,171 @@ namespace Compatible.MiniGolf
             return vh - rim * (into * (5f / 7f) * dip);
         }
 
+        // ---- Replays and pushes (ADR-0006) ---------------------------------
+
+        /// <summary>How much faster than real time a replay behind its putt may run: briefly, and not so fast that it looks wrong.</summary>
+        public const float FastestReplay = 2f;
+
+        /// <summary>
+        /// How far behind the owner's putt a replay starts: from the server time it was struck
+        /// to the server time it arrived, never negative (clocks differ a little), and never more
+        /// than any putt can roll before it counts as stuck.
+        /// </summary>
+        public static float ReplayBehind(double struckAt, double arrivedAt)
+        {
+            double behind = arrivedAt - struckAt;
+            if (behind <= 0.0) return 0f;
+            return behind >= DefaultStuckTimeout ? DefaultStuckTimeout : (float)behind;
+        }
+
+        /// <summary>How much faster than real time a replay plays its next step of dt, while it is behind seconds behind.</summary>
+        public static float ReplaySpeed(float behind, float dt)
+        {
+            if (behind <= 0f || dt <= 0f) return 1f;
+            return Mathf.Min(FastestReplay, 1f + behind / dt);
+        }
+
+        /// <summary>How far behind a replay still is after a step of dt played at speed.</summary>
+        public static float StillBehind(float behind, float speed, float dt)
+        {
+            float left = behind - (speed - 1f) * dt;
+            return left > 1e-5f ? left : 0f;   // what rounding leaves over is caught up
+        }
+
+        // ---- Replay distance (ADR-0008) ------------------------------------
+
+        /// <summary>The world's replay distance unless the creator sets another (GolfManager.replayDistance, which starts from it like the other world defaults here), metres.</summary>
+        public const float DefaultReplayDistance = 25f;
+
+        /// <summary>
+        /// Whether this client plays a ball's putts out with physics: always its own ball; another
+        /// player's only within the replay distance of the viewer (the local player). Farther away
+        /// it skips the roll and appears at its rest spot when the owner reports it.
+        /// </summary>
+        public static bool PlaysOut(bool ownBall, Vector3 ballCentre, Vector3 viewer, float replayDistance)
+        {
+            if (ownBall) return true;
+            if (replayDistance <= 0f) return false;
+            return (ballCentre - viewer).sqrMagnitude <= replayDistance * replayDistance;
+        }
+
+        // ---- Trails (the catalog's trail slot) ------------------------------
+
+        /// <summary>
+        /// Whether a ball draws its trail now: only while it rolls here (played out on this client:
+        /// the player's own, or another player's replayed within the replay distance; a ball that
+        /// jumps to its rest spot never rolls here), and another player's only while the local
+        /// player shows other players' trails.
+        /// </summary>
+        public static bool ShowsTrail(bool ownBall, bool showOtherPlayersTrails, bool rollingHere)
+        {
+            if (!rollingHere) return false;
+            return ownBall || showOtherPlayersTrails;
+        }
+
+        /// <summary>
+        /// A trail's start and end colours: a white trail (its art sets no colour) takes the ball's
+        /// colour, keeping its own fade (alpha); one whose art sets a colour keeps it.
+        /// </summary>
+        public static Color[] TrailColours(Color artStart, Color artEnd, Color ball)
+        {
+            Color[] colours = new Color[2];
+            if (IsWhite(artStart) && IsWhite(artEnd))
+            {
+                colours[0] = new Color(ball.r, ball.g, ball.b, artStart.a);
+                colours[1] = new Color(ball.r, ball.g, ball.b, artEnd.a);
+            }
+            else
+            {
+                colours[0] = artStart;
+                colours[1] = artEnd;
+            }
+            return colours;
+        }
+
+        /// <summary>How far a ball may be moved and its trail still fade where it is, rather than be wiped, metres.</summary>
+        public const float TrailJump = 0.05f;
+
+        /// <summary>
+        /// Whether moving a ball from one spot to another is a jump that wipes what its trail drew
+        /// (so no streak crosses the course), rather than the small correction to a rest spot at
+        /// the end of a replay.
+        /// </summary>
+        public static bool JumpWipesTrail(Vector3 from, Vector3 to)
+        {
+            return (to - from).sqrMagnitude > TrailJump * TrailJump;
+        }
+
+        private static bool IsWhite(Color c)
+        {
+            return c.r >= 0.99f && c.g >= 0.99f && c.b >= 0.99f;
+        }
+
+        /// <summary>
+        /// Whether a ball woken for a push came to rest anywhere new: moved less than 2 mm, it was
+        /// only woken, never pushed, and its rest spot stands.
+        /// </summary>
+        public static bool WasMovedByPush(Vector3 wokeAt, Vector3 restedAt)
+        {
+            return (restedAt - wokeAt).sqrMagnitude > 0.002f * 0.002f;
+        }
+
+        // ---- Dropping into the cup (#76) -----------------------------------
+        // Once the ball step (or the owner's report) has sunk the ball, it drops into the cup: a
+        // short scripted fall, purely a look, the same on every client. The owner's ball and a replay
+        // that sank drop from where they are; a ball that never rolled to the cup here (beyond the
+        // replay distance, a late joiner's, or a replay that ended elsewhere) appears at the cup and
+        // drops in. Every one comes to rest on the bottom of the cup, under its centre. The cup's art
+        // shows the inside of the hole (see the Hole prefab's Cup Hole); the drop needs nothing of it.
+
+        /// <summary>
+        /// Where a sunk ball's drop starts: where it is, when it is at the cup (its centre over the
+        /// hole or touching its rim, at the green's level), or else at the cup's centre on the green.
+        /// </summary>
+        public static Vector3 SinkDropFrom(Vector3 ballCentre, Vector3 cupCentre, float cupRadius, float ballRadius)
+        {
+            float dx = ballCentre.x - cupCentre.x;
+            float dz = ballCentre.z - cupCentre.z;
+            float dy = ballCentre.y - cupCentre.y;
+            float reach = cupRadius + ballRadius;
+            bool atCup = dx * dx + dz * dz <= reach * reach && dy >= -ballRadius && dy <= ballRadius * 2.5f;
+            return atCup ? ballCentre : cupCentre + Vector3.up * ballRadius;
+        }
+
+        /// <summary>Where a sunk ball comes to rest: on the bottom of the cup (GolfHole.CupDepth down), under its centre.</summary>
+        public static Vector3 SunkRestCentre(Vector3 cupCentre, float ballRadius)
+        {
+            return cupCentre + Vector3.up * (ballRadius - GolfHole.CupDepth);
+        }
+
+        /// <summary>
+        /// Where the ball is a share t (0 to 1) of the way through its drop from one spot to the
+        /// other: it carries on across the opening, slowing (ease out), as it falls ever faster
+        /// (ease in), so it is over the middle of the hole before it is below the green.
+        /// </summary>
+        public static Vector3 SinkDropAt(Vector3 from, Vector3 to, float t)
+        {
+            t = Mathf.Clamp01(t);
+            float across = 1f - (1f - t) * (1f - t);
+            float down = t * t;
+            return new Vector3(
+                Mathf.Lerp(from.x, to.x, across),
+                Mathf.Lerp(from.y, to.y, down),
+                Mathf.Lerp(from.z, to.z, across));
+        }
+
         private void Update()
         {
+            StepSink(Time.deltaTime);
+        }
+
+        /// <summary>Carry a sunk ball's drop into the cup this many seconds further (each frame, while it drops).</summary>
+        public void StepSink(float seconds)
+        {
             if (!isSunk || sinkTimer >= SinkDuration) return;
-            sinkTimer += Time.deltaTime;
-            float t = Mathf.Clamp01(sinkTimer / SinkDuration);
-            transform.position = Vector3.Lerp(sinkFrom, sinkTo, t * t);
+            sinkTimer += seconds;
+            transform.position = SinkDropAt(sinkFrom, sinkTo, sinkTimer / SinkDuration);
+            if (sinkTimer >= SinkDuration) UpdateTicking();   // down in the cup: nothing more to do
         }
 
         private void Settle()
@@ -722,6 +1302,18 @@ namespace Compatible.MiniGolf
             rb.angularVelocity = Vector3.zero;
             rb.isKinematic = true;
             isMoving = false;
+            StopTrail(false);
+            UpdateTicking();
+            if (pushed && !WasMovedByPush(wokeAt, rb.position))
+            {
+                // Woken for a push that never came: back where it was, as it was, with nothing to report.
+                transform.position = wokeAt;
+                rb.position = wokeAt;
+                puttStartCentre = startBeforePush;
+                UpdateFlag();
+                return;
+            }
+            UpdateFlag();   // where it came to rest
             if (kit == null) return;
             if (puppet) kit._OnPuppetRest();
             else kit._OnBallRest();
@@ -738,9 +1330,14 @@ namespace Compatible.MiniGolf
             }
             rb.isKinematic = true;
             sinkTimer = 0f;
-            sinkFrom = transform.position;
             Vector3 c = hole.cup.position;
-            sinkTo = new Vector3(c.x, c.y - radius * 3f, c.z);
+            sinkFrom = SinkDropFrom(transform.position, c, hole.cupRadius, radius);
+            sinkTo = SunkRestCentre(c, radius);
+            // A ball that never rolled to the cup here appears there: what its trail drew is wiped.
+            StopTrail(sinkFrom != transform.position);
+            transform.position = sinkFrom;
+            UpdateTicking();
+            UpdateFlag();
         }
     }
 }

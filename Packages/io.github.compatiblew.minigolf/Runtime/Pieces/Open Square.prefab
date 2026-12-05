@@ -12,7 +12,7 @@ GameObject:
   - component: {fileID: 7793054721878862740}
   - component: {fileID: 7902116279347788068}
   - component: {fileID: 6002538508908057742}
-  m_Layer: 0
+  m_Layer: 17
   m_Name: Gate Left
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -105,7 +105,7 @@ MeshCollider:
   serializedVersion: 5
   m_Convex: 0
   m_CookingOptions: 30
-  m_Mesh: {fileID: 7982269128541446860, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
+  m_Mesh: {fileID: 7476158920255960777, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
 --- !u!1 &446479847723218289
 GameObject:
   m_ObjectHideFlags: 0
@@ -155,7 +155,7 @@ GameObject:
   - component: {fileID: 7274227724085797462}
   - component: {fileID: 6486355081115853354}
   - component: {fileID: 9045297335287622644}
-  m_Layer: 0
+  m_Layer: 17
   m_Name: Walls
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -248,7 +248,7 @@ MeshCollider:
   serializedVersion: 5
   m_Convex: 0
   m_CookingOptions: 30
-  m_Mesh: {fileID: -432333490188883652, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
+  m_Mesh: {fileID: 8383536043953508998, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
 --- !u!1 &3535551698704377063
 GameObject:
   m_ObjectHideFlags: 0
@@ -367,7 +367,7 @@ GameObject:
   - component: {fileID: 2091555282558871002}
   - component: {fileID: 4135315853966031315}
   - component: {fileID: 6166009767258588139}
-  m_Layer: 0
+  m_Layer: 17
   m_Name: Gate Right
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -460,7 +460,7 @@ MeshCollider:
   serializedVersion: 5
   m_Convex: 0
   m_CookingOptions: 30
-  m_Mesh: {fileID: 1779077668307881996, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
+  m_Mesh: {fileID: -424738064275461361, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
 --- !u!1 &6899389938743488075
 GameObject:
   m_ObjectHideFlags: 0
@@ -473,7 +473,7 @@ GameObject:
   - component: {fileID: 6176792247599850712}
   - component: {fileID: 1060823047675453389}
   - component: {fileID: 7633470626559726934}
-  m_Layer: 0
+  m_Layer: 17
   m_Name: Gate Front
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -566,7 +566,7 @@ MeshCollider:
   serializedVersion: 5
   m_Convex: 0
   m_CookingOptions: 30
-  m_Mesh: {fileID: 5108142610602803470, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
+  m_Mesh: {fileID: 4178555609010270662, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
 --- !u!1 &7397436556277166871
 GameObject:
   m_ObjectHideFlags: 0
@@ -579,7 +579,7 @@ GameObject:
   - component: {fileID: 7759891262141843095}
   - component: {fileID: 3225745746723399451}
   - component: {fileID: 1706095153925788444}
-  m_Layer: 0
+  m_Layer: 17
   m_Name: Gate Back
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -672,4 +672,4 @@ MeshCollider:
   serializedVersion: 5
   m_Convex: 0
   m_CookingOptions: 30
-  m_Mesh: {fileID: -8622670948286803183, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}
+  m_Mesh: {fileID: 9193051524268263601, guid: a78c52997e0ea3d458cf36ce237837e4, type: 2}

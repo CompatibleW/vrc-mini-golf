@@ -151,7 +151,7 @@ GameObject:
   - component: {fileID: 5741588969669889865}
   - component: {fileID: 8329896520553177560}
   - component: {fileID: 5548440023305079267}
-  m_Layer: 0
+  m_Layer: 17
   m_Name: Walls
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -244,4 +244,4 @@ MeshCollider:
   serializedVersion: 5
   m_Convex: 0
   m_CookingOptions: 30
-  m_Mesh: {fileID: 7370036074699534686, guid: e8aa9ffea950ca140828b4f1b213278c, type: 2}
+  m_Mesh: {fileID: -560712100252169943, guid: e8aa9ffea950ca140828b4f1b213278c, type: 2}

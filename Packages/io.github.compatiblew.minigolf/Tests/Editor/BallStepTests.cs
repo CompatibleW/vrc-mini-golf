@@ -53,7 +53,7 @@ namespace Compatible.MiniGolf.Tests
         [TestCase(Unity)]
         public void A_1_6_m_per_s_putt_into_a_rail_at_45_degrees_bounces_back(float dt)
         {
-            // A wood rail (the shipped Wall surface) 0.3 m to the left.
+            // A rail with the shipped Wall surface 0.3 m to the left.
             BallRun run = BallRun.Flat(dt).WithRail(new Vector3(-0.3f, 0f, 0f), Vector3.right, 0.65f, 0.25f);
             float along = 1.6f * Mathf.Sqrt(0.5f);
             run.Putt(new Vector3(-along, 0f, along));
@@ -84,6 +84,71 @@ namespace Compatible.MiniGolf.Tests
             Assert.That(v.x, Is.EqualTo(0.45f).Within(0.01f), "off the first rail");
             Assert.That(v.z, Is.EqualTo(0.45f).Within(0.01f), "off the second rail");
             Assert.That(GolfBall.BallWallHitStrength(ball), Is.EqualTo(1f).Within(0.01f));
+        }
+
+        // ---- Rails across joins (#69) ----------------------------------------------------------
+        //
+        // A ball rolling along a rail (to its left, facing +x) at 2 m/s, which it met side on, too
+        // gently to bounce. At a join PhysX meets it with the next piece's rail at a slight angle,
+        // and pushes it off, back against its way.
+
+        private static readonly float R = GolfBall.DefaultBallRadius;
+        private static readonly Vector3 Along = new Vector3(0f, 0f, 2f);
+
+        private static Vector3[] RollingAlongARail()
+        {
+            var at = new Vector3(0f, R, 0f);
+            Vector3[] ball = GolfBall.LaunchedBall(at, Along + new Vector3(-0.01f, 0f, 0f));
+            Vector3[] touch = GolfBall.AddWallHit(GolfBall.Touch(Vector3.up, 0.35f, GolfBall.ZoneInPlay), Vector3.right, 0.65f, 0.25f);
+            return GolfBall.StepBall(ball, at, Along, touch, GolfBall.DefaultSettings(), Quest);
+        }
+
+        /// <summary>The next step, a step further along, PhysX's velocity and any wall hit given.</summary>
+        private static Vector3[] NextStep(Vector3[] ball, Vector3 offTheRail, Vector3 physX, Vector3 hit)
+        {
+            Vector3[] touch = GolfBall.Touch(Vector3.up, 0.35f, GolfBall.ZoneInPlay);
+            if (hit != Vector3.zero) touch = GolfBall.AddWallHit(touch, hit, 0.65f, 0.25f);
+            Vector3 at = new Vector3(0f, R, 0f) + Along * Quest + offTheRail;
+            return GolfBall.StepBall(ball, at, physX, touch, GolfBall.DefaultSettings(), Quest);
+        }
+
+        /// <summary>A wall's normal turned by some degrees from the rail's, back against the ball's way.</summary>
+        private static Vector3 Turned(float degrees)
+        {
+            return Quaternion.Euler(0f, degrees, 0f) * Vector3.right;
+        }
+
+        [Test]
+        public void A_ball_rolling_along_a_rail_rolls_on_along_the_next_pieces_rail_as_if_there_were_no_join()
+        {
+            Vector3[] ball = RollingAlongARail();
+            Vector3 plain = GolfBall.BallVelocity(NextStep(ball, Vector3.zero, GolfBall.BallVelocity(ball), Vector3.zero));
+
+            // The next rail turned 3° and PhysX's push off it.
+            Vector3 pushed = GolfBall.BallVelocity(ball) + 0.1f * Turned(3f);
+            Vector3[] next = NextStep(ball, Vector3.zero, pushed, Turned(3f));
+
+            Assert.AreEqual(0, GolfBall.BallEvents(next) & GolfBall.BallWallHit, "no bounce off it");
+            Assert.That(Vector3.Distance(GolfBall.BallVelocity(next), plain), Is.LessThan(1e-4f), "rolling on as along one rail");
+        }
+
+        [Test]
+        public void A_ball_rolling_along_a_rail_still_bounces_off_a_wall_across_its_way()
+        {
+            // A bank wedge's face, at 45° to the rail.
+            Vector3[] next = NextStep(RollingAlongARail(), Vector3.zero, Along, Turned(45f));
+
+            Assert.AreNotEqual(0, GolfBall.BallEvents(next) & GolfBall.BallWallHit, "it bounces");
+            Assert.That(GolfBall.BallVelocity(next).x, Is.GreaterThan(0.5f), "away from the rail");
+        }
+
+        [Test]
+        public void A_ball_that_has_left_a_rail_bounces_off_the_next_as_before()
+        {
+            // 1 cm off the line it rolled along the rail on.
+            Vector3[] next = NextStep(RollingAlongARail(), new Vector3(0.01f, 0f, 0f), Along, Turned(3f));
+
+            Assert.AreNotEqual(0, GolfBall.BallEvents(next) & GolfBall.BallWallHit, "it bounces");
         }
 
         [Test]

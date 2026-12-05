@@ -65,7 +65,7 @@ namespace Compatible.MiniGolf.Editor
                     Collider hazard = GolfHoleTools.AddHazard(hole);
                     Selection.activeGameObject = hazard.gameObject;
                 }
-                if (GUILayout.Button(new GUIContent("Snap to surface", "Drops the tee and the cup onto the surface below each of them.")))
+                if (GUILayout.Button(new GUIContent("Snap to surface", "Drops the tee and the cup onto the surface below each of them. A cup on a Dished Cup goes to the centre of its dish.")))
                 {
                     GolfHoleTools.SnapToSurface(hole);
                 }

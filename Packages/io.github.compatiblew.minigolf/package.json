@@ -1,14 +1,23 @@
 {
   "name": "io.github.compatiblew.minigolf",
   "displayName": "VRC Mini Golf",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0-beta.2",
   "unity": "2022.3",
   "description": "Drop-in mini golf for VRChat worlds: any number of courses and holes, per-player putters and balls, scorecards, angle-lock putting.",
   "author": {
     "name": "Compatible"
   },
+  "documentationUrl": "https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/Documentation~/getting-started.md",
+  "changelogUrl": "https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/CHANGELOG.md",
   "vpmDependencies": {
     "com.vrchat.worlds": "3.10.x"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "samples": [
+    {
+      "displayName": "Example Course",
+      "description": "A finished six-hole course built only from starter pieces: every piece, both moving pieces, per-hole settings and a small catalog.",
+      "path": "Samples~/Example Course"
+    }
+  ]
 }

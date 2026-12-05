@@ -6,16 +6,24 @@ using VRC.SDKBase;
 namespace Compatible.MiniGolf
 {
     /// <summary>
-    /// World-space scoreboard for one course. Reads every player's kit once a
-    /// second; nothing is synced by the board itself. Players who leave stay
-    /// on the board marked "away" until the instance empties.
-    /// Pure view: replace it with your own UI that reads the same kit getters.
+    /// World-space scoreboard for one course. Reads every player's kit when one
+    /// of them changes on its course (at most once a second), or a player
+    /// joins or leaves; nothing per frame, and nothing is synced by the board
+    /// itself. Players who leave stay on the board marked "away" until the
+    /// instance empties.
+    /// Pure view. Creators restyle the board and its Table text (the docs' Replacing art
+    /// page) and keep the scoreboard. There is no public scripting API, so their own
+    /// scripts don't read the kit (the docs' Getting started).
     /// </summary>
+    [HelpURL("https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/Documentation~/replacing-art.md#the-scoreboard")]
     [UdonBehaviourSyncMode(BehaviourSyncMode.None)]
     public class GolfScoreboard : UdonSharpBehaviour
     {
+        [Tooltip("The world's golf manager. Linked for you when it is empty.")]
         public GolfManager manager;
+        [Tooltip("The course this scoreboard shows: every player's scores on it.")]
         public GolfCourse course;
+        [Tooltip("The TextMeshPro the scores are written into. Restyle it (font, size, colours) as you like.")]
         public TextMeshPro table;
         [Tooltip("Rows shown at once; your own row is always added if it would be cut.")]
         public int maxRows = 16;
@@ -24,6 +32,8 @@ namespace Compatible.MiniGolf
 
         private const int CacheSize = 96;
         private string[] cacheName = new string[CacheSize];
+        // Each row's ball colour, for the dot before the name.
+        private Color[] cacheColour = new Color[CacheSize];
         private int[] cacheScores = new int[CacheSize * 36];
         private int[] cacheCurrentHole = new int[CacheSize];
         private bool[] cachePresent = new bool[CacheSize];
@@ -31,14 +41,44 @@ namespace Compatible.MiniGolf
         private int[] cacheOrder = new int[CacheSize];
 
         private VRCPlayerApi[] players = new VRCPlayerApi[100];
-        private float nextRefresh;
         private int page;
-        private float nextPageFlip;
 
-        private void Update()
+        /// <summary>A change redraws the board this many seconds later, with any others that came meanwhile.</summary>
+        private const float RefreshDelay = 1f;
+        private const float PageFlipSeconds = 8f;
+        private bool refreshQueued;
+        private bool pageFlipQueued;
+
+        private void Start()
         {
-            if (Time.time < nextRefresh) return;
-            nextRefresh = Time.time + 1f;
+            if (course != null) course._AddScoreboard(this);
+            _QueueRefresh();
+        }
+
+        public override void OnPlayerJoined(VRCPlayerApi player) { _QueueRefresh(); }
+
+        // The leaving player's kit goes with them: their row stays, marked away.
+        public override void OnPlayerLeft(VRCPlayerApi player) { _QueueRefresh(); }
+
+        /// <summary>Redraw the board soon: once, however many changes come in the meantime.</summary>
+        public void _QueueRefresh()
+        {
+            if (refreshQueued) return;
+            refreshQueued = true;
+            SendCustomEventDelayedSeconds(nameof(_RefreshNow), RefreshDelay);
+        }
+
+        public void _RefreshNow()
+        {
+            refreshQueued = false;
+            Refresh();
+        }
+
+        /// <summary>A long course's board shows its front and back halves in turn.</summary>
+        public void _FlipPage()
+        {
+            pageFlipQueued = false;
+            page = 1 - page;
             Refresh();
         }
 
@@ -62,6 +102,7 @@ namespace Compatible.MiniGolf
                 int slot = FindOrAddSlot(player.displayName);
                 if (slot < 0) continue;
                 cachePresent[slot] = true;
+                cacheColour[slot] = kit.GetBallColour();
                 for (int h = 0; h < holes; h++) cacheScores[slot * 36 + h] = kit.GetHoleScore(h);
                 cacheCurrentHole[slot] = kit.IsRoundActive() ? kit.GetHoleIndex() : -1;
             }
@@ -149,10 +190,10 @@ namespace Compatible.MiniGolf
             int first = 0, last = holes;
             if (holes > holesPerPage)
             {
-                if (Time.time > nextPageFlip)
+                if (!pageFlipQueued)
                 {
-                    page = 1 - page;
-                    nextPageFlip = Time.time + 8f;
+                    pageFlipQueued = true;
+                    SendCustomEventDelayedSeconds(nameof(_FlipPage), PageFlipSeconds);
                 }
                 int half = (holes + 1) / 2;
                 first = page == 0 ? 0 : half;
@@ -194,10 +235,8 @@ namespace Compatible.MiniGolf
 
         private string BuildRow(int slot, int first, int last, int holes, float nameW, float holeW, float totX, float parX, bool isLocal)
         {
-            string name = cacheName[slot];
-            if (name.Length > 14) name = name.Substring(0, 13) + "…";
             string row = isLocal ? "<color=#ffe680>" : (cachePresent[slot] ? "" : "<color=#888888>");
-            row += "<pos=0em>" + name + (cachePresent[slot] ? "" : " (away)");
+            row += "<pos=0em>" + NameCell(cacheName[slot], cacheColour[slot]) + (cachePresent[slot] ? "" : " (away)");
             for (int h = first; h < last; h++)
             {
                 int sc = cacheScores[slot * 36 + h];
@@ -210,6 +249,14 @@ namespace Compatible.MiniGolf
             row += "<pos=" + F(totX) + "em>" + Total(slot, holes) + "<pos=" + F(parX) + "em>" + par;
             if (isLocal || !cachePresent[slot]) row += "</color>";
             return row + "\n";
+        }
+
+        /// <summary>A row's name: a dot in the player's ball colour, then their name (cut if long).</summary>
+        public static string NameCell(string name, Color colour)
+        {
+            if (name == null) name = "";
+            if (name.Length > 13) name = name.Substring(0, 12) + "…";
+            return "<color=#" + GolfCatalog.Hex(colour) + ">•</color> " + name;
         }
 
         private string F(float v)

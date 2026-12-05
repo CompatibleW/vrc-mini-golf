@@ -6,7 +6,8 @@
         "VRC.Udon",
         "VRC.SDKBase",
         "VRC.SDK3",
-        "Unity.TextMeshPro"
+        "Unity.TextMeshPro",
+        "UnityEngine.UI"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

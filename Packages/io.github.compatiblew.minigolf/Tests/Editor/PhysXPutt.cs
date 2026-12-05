@@ -17,13 +17,27 @@ namespace Compatible.MiniGolf.Tests
     internal sealed class PhysXPutt : IDisposable
     {
         private const float Dt = 1f / 90f;
-        private const int BallLayer = 2;   // Ignore Raycast, so the ground ray skips the ball itself
+        /// <summary>Ignore Raycast: the ball's layer unless a test asks for another.</summary>
+        private const int IgnoreRaycastLayer = 2;
+        /// <summary>GolfHole.colliderContactOffset's default.</summary>
+        private const float HoleContactOffset = 0.002f;
 
         private readonly SimulationMode previousMode;
         private readonly List<GameObject> objects = new List<GameObject>();
+        /// <summary>The ball's layer; the ground ray skips it.</summary>
+        private readonly int ballLayer;
+        /// <summary>Bounce the ball off still walls and bumpers the way GolfBall.OnCollisionEnter does (StillWallHits).</summary>
+        private readonly bool bounceOffStillWalls;
 
-        public PhysXPutt()
+        /// <summary>
+        /// Putts with the ball on a layer: Ignore Raycast, or the game's ball layer to play by the
+        /// project's collision matrix. Still walls only stop the ball unless bounceOffStillWalls,
+        /// as the tests written before it expect.
+        /// </summary>
+        public PhysXPutt(int ballLayer = IgnoreRaycastLayer, bool bounceOffStillWalls = false)
         {
+            this.ballLayer = ballLayer;
+            this.bounceOffStillWalls = bounceOffStillWalls;
             previousMode = Physics.simulationMode;
             Physics.simulationMode = SimulationMode.Script;
         }
@@ -46,6 +60,8 @@ namespace Compatible.MiniGolf.Tests
         {
             var go = (GameObject)PrefabUtility.InstantiatePrefab(MiniGolfPrefabs.LoadPiece(name));
             go.transform.SetPositionAndRotation(pivot, Quaternion.Euler(0f, yaw, 0f));
+            // Pieces sit under a hole, which sets its own colliders' contact offset when it starts.
+            foreach (Collider c in go.GetComponentsInChildren<Collider>(true)) c.contactOffset = HoleContactOffset;
             return Add(go);
         }
 
@@ -58,6 +74,14 @@ namespace Compatible.MiniGolf.Tests
             public float Travelled;
             public bool Rested;
             public bool Sunk;
+            public bool Stuck;
+            /// <summary>For a ball left at rest: a moving piece woke it to be pushed, from this spot.</summary>
+            public bool Woken;
+            public Vector3 WokeAt;
+            /// <summary>How many times a moving piece's part hit the ball.</summary>
+            public int PartHits;
+            /// <summary>How many times the ball bounced off a still wall or bumper (only when the harness bounces it).</summary>
+            public int WallHits;
             public Vector3 End => Path[Path.Count - 1];
             public float FurthestZ
             {
@@ -67,6 +91,25 @@ namespace Compatible.MiniGolf.Tests
                     foreach (Vector3 p in Path) z = Mathf.Max(z, p.z);
                     return z;
                 }
+            }
+
+            /// <summary>The highest the ball's centre got.</summary>
+            public float Highest
+            {
+                get
+                {
+                    float y = float.MinValue;
+                    foreach (Vector3 p in Path) y = Mathf.Max(y, p.y);
+                    return y;
+                }
+            }
+
+            /// <summary>How fast the ball was going when its centre first passed z (0 if it never did).</summary>
+            public float SpeedAt(float z)
+            {
+                for (int i = 1; i < Path.Count; i++)
+                    if (Path[i].z >= z) return (Path[i] - Path[i - 1]).magnitude / Dt;
+                return 0f;
             }
 
             /// <summary>The highest the ball got off the green while its centre was between two z values.</summary>
@@ -85,11 +128,39 @@ namespace Compatible.MiniGolf.Tests
         /// </summary>
         public Run Play(Vector3 start, Vector3 velocity, float maxSeconds = 20f, float[] settings = null)
         {
+            return Roll(start, velocity, 0.0, 0f, false, maxSeconds, settings);
+        }
+
+        /// <summary>
+        /// A putt among moving pieces, struck at a server time. A replay that arrives behind seconds
+        /// later starts then, with the pieces where they are by then, and catches up the way
+        /// GolfBall.Replay does (ADR-0006); the owner's own putt has behind 0.
+        /// </summary>
+        public Run PlayOnTheClock(Vector3 start, Vector3 velocity, double struckAt, float behind = 0f, float maxSeconds = 20f)
+        {
+            return Roll(start, velocity, struckAt + behind, behind, false, maxSeconds, null);
+        }
+
+        /// <summary>
+        /// A ball left at rest at a centre from a server time on: a moving piece about to reach it
+        /// wakes it, the way GolfMovingPiece does, and it is pushed and plays out until it rests again.
+        /// </summary>
+        public Run RestOnTheClock(Vector3 centre, double from, float maxSeconds = 20f)
+        {
+            return Roll(centre, Vector3.zero, from, 0f, true, maxSeconds, null);
+        }
+
+        private Run Roll(Vector3 start, Vector3 velocity, double clock, float behind, bool atRest, float maxSeconds, float[] settings)
+        {
             float r = GolfBall.DefaultBallRadius;
+            var pieces = new List<GolfMovingPiece>();
+            foreach (GameObject go in objects)
+                if (go != null) pieces.AddRange(go.GetComponentsInChildren<GolfMovingPiece>());
             GameObject ballGo = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            StillWallHits stillWalls = null;
             try
             {
-                ballGo.layer = BallLayer;
+                ballGo.layer = ballLayer;
                 ballGo.transform.localScale = Vector3.one * (2f * r);
                 ballGo.transform.position = start;
                 SphereCollider col = ballGo.GetComponent<SphereCollider>();
@@ -101,15 +172,20 @@ namespace Compatible.MiniGolf.Tests
                 rb.useGravity = false;
                 rb.maxAngularVelocity = GolfBall.DefaultMaxSpin;
                 rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+                rb.isKinematic = atRest;
+                if (bounceOffStillWalls) stillWalls = new StillWallHits(col, r);
                 Physics.SyncTransforms();
 
-                rb.velocity = velocity;
+                if (!atRest) rb.velocity = velocity;
                 Vector3[] ball = GolfBall.LaunchedBall(start, velocity);
                 settings = settings ?? GolfBall.DefaultSettings();
                 var run = new Run();
                 Vector3 last = start;
-                const int groundMask = ~(1 << BallLayer);
-                for (float t = 0f; t < maxSeconds; t += Dt)
+                int groundMask = ~(1 << ballLayer);
+                float lastSpeed = 1f;
+                Vector3[] partHits = GolfBall.Touch(Vector3.zero, 0f, GolfBall.ZoneInPlay);
+                var touching = new HashSet<Collider>();
+                for (float t = 0f; t < maxSeconds; t += Dt, clock += Dt)
                 {
                     Vector3 pos = rb.position;
                     run.Travelled += (pos - last).magnitude;
@@ -117,24 +193,41 @@ namespace Compatible.MiniGolf.Tests
                     run.Path.Add(pos);
                     run.Gaps.Add(GapAboveGreen(pos, r, groundMask));
 
-                    Vector3 n = Vector3.zero;
-                    float mu = GolfBall.DefaultSurfaceFriction;
-                    if (Physics.Raycast(pos, Vector3.down, out RaycastHit hit, r + 0.01f, groundMask, QueryTriggerInteraction.Ignore))
+                    // Each moving piece's FixedUpdate: its part to where the clock says, and a resting
+                    // ball it is about to reach woken to be pushed.
+                    foreach (GolfMovingPiece piece in pieces) piece.PoseAt(clock);
+                    if (rb.isKinematic)
                     {
-                        n = hit.normal;
-                        if (hit.collider.sharedMaterial != null) mu = hit.collider.sharedMaterial.dynamicFriction;
+                        if (!pieces.Exists(p => p.IsAboutToReach(pos, r, Dt)))
+                        {
+                            Physics.Simulate(Dt);
+                            continue;
+                        }
+                        run.Woken = true;
+                        run.WokeAt = pos;
+                        rb.isKinematic = false;
+                        ball = GolfBall.LaunchedBall(pos, Vector3.zero);
                     }
-                    ball = GolfBall.StepBall(ball, pos, rb.velocity, GolfBall.Touch(n, mu, GolfBall.ZoneInPlay), settings, Dt);
+
+                    float speed = GolfBall.ReplaySpeed(behind, Dt);
+                    behind = GolfBall.StillBehind(behind, speed, Dt);
+                    Vector3[] touch = GolfBall.FindGround(partHits, ball, pos, r, groundMask, GolfBall.ZoneInPlay);
+                    ball = GolfBall.StepBall(ball, pos, rb.velocity / lastSpeed, touch, settings, Dt * speed);
+                    partHits = GolfBall.Touch(Vector3.zero, 0f, GolfBall.ZoneInPlay);
                     int events = GolfBall.BallEvents(ball);
-                    if ((events & (GolfBall.BallAtRest | GolfBall.BallSunk)) != 0)
+                    if ((events & (GolfBall.BallAtRest | GolfBall.BallSunk | GolfBall.BallStuck)) != 0)
                     {
                         run.Rested = (events & GolfBall.BallAtRest) != 0;
                         run.Sunk = (events & GolfBall.BallSunk) != 0;
+                        run.Stuck = (events & GolfBall.BallStuck) != 0;
                         break;
                     }
-                    rb.velocity = GolfBall.BallVelocity(ball);
-                    rb.angularVelocity = GolfBall.BallSpin(ball);
+                    rb.velocity = GolfBall.BallVelocity(ball) * speed;
+                    rb.angularVelocity = GolfBall.BallSpin(ball) * speed;
+                    lastSpeed = speed;
                     Physics.Simulate(Dt);
+                    partHits = HitsFromMovingParts(pieces, ball, rb.position, r, touching, partHits, ref run.PartHits);
+                    if (stillWalls != null) partHits = stillWalls.AddHits(ball, rb.position, partHits, ref run.WallHits);
                 }
                 if (!run.Rested)
                 {
@@ -148,7 +241,35 @@ namespace Compatible.MiniGolf.Tests
             finally
             {
                 Object.DestroyImmediate(ballGo);
+                stillWalls?.Dispose();
             }
+        }
+
+        /// <summary>
+        /// What GolfBall.OnCollisionEnter reports for a moving piece's part: each part collider the
+        /// ball has just come into contact with (within PhysX's contact offset), as a wall hit with
+        /// the part's surface velocity there. (Still walls only stop the ball, unless the harness bounces it off them: StillWallHits.)
+        /// </summary>
+        private static Vector3[] HitsFromMovingParts(List<GolfMovingPiece> pieces, Vector3[] ball, Vector3 centre, float r, HashSet<Collider> touching, Vector3[] hits, ref int count)
+        {
+            foreach (GolfMovingPiece piece in pieces)
+                foreach (Collider part in piece.movingPart.GetComponentsInChildren<Collider>())
+                {
+                    Vector3 closest = part.ClosestPoint(centre);
+                    float d = Vector3.Distance(closest, centre);
+                    if (d > r + 0.005f)
+                    {
+                        touching.Remove(part);
+                        continue;
+                    }
+                    if (!touching.Add(part) || d < 1e-6f) continue;
+                    Vector3 n = (centre - closest) / d;
+                    if (GolfBall.IsGround(ball, n)) continue;   // as GolfBall: a floor, not a wall
+                    PhysicMaterial m = part.sharedMaterial;
+                    hits = GolfBall.AddMovingWallHit(hits, n, m.bounciness, m.dynamicFriction, piece.PartVelocityAt(closest));
+                    count++;
+                }
+            return hits;
         }
 
         /// <summary>The gap between the ball and the surface under it, measured along that surface's normal.</summary>

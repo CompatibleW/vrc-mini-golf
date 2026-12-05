@@ -99,6 +99,14 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void The_fixed_grip_holds_the_putter_where_Fit_expects_the_hand()
+        {
+            // Fit lengthens the putter by the stretch above the hand, so the head reaches the ground.
+            float below = putter.transform.InverseTransformPoint(ExactGrip().position).y;
+            Assert.AreEqual(-GolfPutter.FixedGripFromTop, below, 1e-4f);
+        }
+
+        [Test]
         public void Either_hand_holds_it_the_same_way_up()
         {
             // VRChat mirrors only the Exact Grip's side-to-side axis (+Y) between the hands, so

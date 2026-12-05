@@ -76,6 +76,28 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void Snap_to_surface_centres_a_cup_put_anywhere_on_a_dished_cup_in_its_dish()
+        {
+            // A Dished Cup on the slab, turned, its dish's centre 1 m in from its pivot.
+            GameObject dish = MiniGolfPrefabs.InstantiatePiece(MiniGolfPrefabs.Pieces.DishedCup, null, "Add piece");
+            dish.transform.SetPositionAndRotation(groundTop + new Vector3(1f, 0f, 0f), Quaternion.Euler(0f, 270f, 0f));
+            Vector3 centre = groundTop;
+            GolfHole hole = GolfHoleTools.AddHole(course, groundTop + new Vector3(-1.5f, 0f, 2f));
+            Vector3 tee = hole.tee.position;
+
+            foreach (Vector3 near in new[] { new Vector3(0.2f, 0.05f, -0.1f), new Vector3(-0.6f, 0f, 0.7f), new Vector3(0f, -0.04f, 0f) })
+            {
+                hole.cup.position = centre + near;
+                GolfHoleTools.SnapToSurface(hole);
+
+                Vector3 spot = dish.transform.Find(MiniGolfPrefabs.Pieces.CupSpot).position;
+                Assert.That(Vector3.Distance(spot, hole.cup.position), Is.LessThan(1e-4f), "on the dish's cup spot, from " + near);
+                Assert.That(Mathf.Abs(spot.x - centre.x) + Mathf.Abs(spot.z - centre.z), Is.LessThan(1e-4f), "the dish's centre");
+            }
+            Assert.That(Vector3.Distance(tee, hole.tee.position), Is.LessThan(1e-4f), "the tee stays where it was");
+        }
+
+        [Test]
         public void Add_Hazard_adds_a_trigger_to_the_holes_hazards()
         {
             GolfHole hole = course.holes[0];

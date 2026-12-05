@@ -3,6 +3,7 @@ using UdonSharp;
 using UnityEngine;
 using VRC.SDK3.Persistence;
 using VRC.SDKBase;
+using VRC.Udon.Common.Enums;
 
 namespace Compatible.MiniGolf
 {
@@ -15,26 +16,54 @@ namespace Compatible.MiniGolf
     /// else replays each stroke locally from its start point and launch
     /// velocity, then snaps to the resting spot the owner reports.
     /// </summary>
+    [HelpURL("https://github.com/CompatibleW/vrc-mini-golf/blob/main/Packages/io.github.compatiblew.minigolf/Documentation~/course-settings.md#player-kit")]
     [UdonBehaviourSyncMode(BehaviourSyncMode.Manual)]
     public class GolfPlayerKit : UdonSharpBehaviour
     {
+        [Tooltip("The world's golf manager. Linked for you when it is empty.")]
         public GolfManager manager;
+        [Tooltip("The kit's ball, inside the kit.")]
         public GolfBall ball;
+        [Tooltip("The kit's putter, inside the kit.")]
         public GolfPutter putter;
 
         [Header("Status text above the ball (optional)")]
+        [Tooltip("The label above the player's ball during their round: their name, hole and strokes. Everyone sees it.")]
         public TextMeshPro statusText;
         [Tooltip("The status text's own transform (Udon can't read it from the text component).")]
         public Transform statusRoot;
+        [Tooltip("How far above the ball's centre the status text floats, metres.")]
         public float statusHeight = 0.3f;
 
+        [Header("Sound (optional)")]
+        [Tooltip("Plays the owner's result sounds (penalty, hole finished, hole-in-one, round finished) at their head: 2D, heard only by them.")]
+        public AudioSource resultAudio;
+        [Tooltip("Plays the sounds only the owner hears at a spot in the world: a panel button's click, the putter rack. 3D; moved to the spot.")]
+        public AudioSource localAudio;
+
         [Header("Player settings (defaults)")]
+        [Tooltip("On = a new player's putter is Auto length: the golf manager's Length Per Eye Height times their avatar's eye height, following their avatar. Off = Manual Length. Players change it with Fit, Auto, Longer and Shorter; their choice is saved.")]
         public bool autoSize = true;
+        [Tooltip("A new player's putter length, metres, when Auto Size is off. Kept within the golf manager's Min Length and Max Length.")]
         public float manualLength = 0.9f;
+        [Tooltip("A new player's putter head size, as a scale, within the golf manager's Min Head Scale and Max Head Scale. Only the look and the face width change; every head putts the same.")]
         public float headScale = 1f;
         [Tooltip("Off = angle lock (aim, hold trigger, swing for power). On = full free swing.")]
         public bool freeSwing = false;
+        [Tooltip("On = a new player sees their aim guide. Each player can turn it off, unless the world's Allow Aim Guide is off for everyone.")]
         public bool showAimGuide = true;
+        [Tooltip("How loud the player hears every sound of the game, 0 to 1.")]
+        [Range(0f, 1f)] public float volume = 1f;
+        [Tooltip("VR controller haptics on putt contact, the putter rack and panel presses.")]
+        public bool haptics = true;
+        [Tooltip("Other players' balls draw their trails (the player's own always does, where the world has trails).")]
+        public bool showOtherTrails = true;
+        // Easier putting: chosen on, chosen off, or not chosen (on for touch only). Not a world
+        // setting: every player starts with it not chosen.
+        private int easierPutting = EasierPuttingNotChosen;
+        // Fit: the putter's length per eye height (GolfPutter.PutterLength), 0 = none. Measured
+        // from the player's hand, never a world setting: every player starts with none.
+        private float fitPerEyeHeight;
 
         // Ball states shared over the network
         public const int BallHidden = 0;
@@ -49,9 +78,14 @@ namespace Compatible.MiniGolf
         [UdonSynced] private int sStrokeId;
         [UdonSynced] private Vector3 sStrokeStart;
         [UdonSynced] private Vector3 sStrokeVel;
+        // VRChat server time the stroke was struck: a replay catches up to it, so it meets the
+        // moving pieces where the owner's ball did (ADR-0006).
+        [UdonSynced] private double sStrokeServerTime;
         [UdonSynced] private Vector3 sRestPos;
         [UdonSynced] private float sPutterLength = 0.9f;
         [UdonSynced] private float sHeadScale = 1f;
+        // The owner's cosmetic choices, one Cosmetic ID per catalog slot: everyone shows them.
+        [UdonSynced] private string[] sCosmetics = new string[0];
 
         // ---- Local round state ---------------------------------------------
         private GolfCourse course;
@@ -61,16 +95,25 @@ namespace Compatible.MiniGolf
         private VRCPlayerApi ownerPlayer;
         private string ownerName = "";
         private int appliedStrokeId = -1;
+        // Remote copies: the last putt applied here was replayed with physics (within the replay
+        // distance), rather than left to appear at its rest spot.
+        private bool replayedStroke;
         // Delayed moves to the next tee that are still queued, and how many of them were
         // queued before the round was restarted or resumed (those must do nothing).
         private int queuedAdvances;
         private int staleAdvances;
         private bool pendingRestCorrection;
+        // Rest-spot deadlines still queued (_RestCorrectionDue): only the last one counts.
+        private int queuedRestDeadlines;
         // When the owner last took a stroke, or a hole began: a round left alone too long is abandoned.
         private float lastStrokeTime;
         private const float LeftAloneCheckSeconds = 1f;
-        private float nextLeftAloneCheck;
-        private float restCorrectionDeadline;
+        // The owner's once-a-second check (_OwnerCheck) is running.
+        private bool ownerChecking;
+        // The status label follows the ball each frame (_FollowStatus) while it is shown.
+        private bool statusFollowing;
+        // The course whose scoreboards last heard from this kit (TellScoreboards).
+        private GolfCourse scoreboardCourse;
 
         // ---- Round rules (ADR-0005) ----------------------------------------
         // The rules of a round as one static, side-effect-free transition:
@@ -554,12 +597,12 @@ namespace Compatible.MiniGolf
         // build treat the course saves as read-only.
         //
         // To add a setting: add a slot at the end (never reuse or reorder one), raise
-        // SettingCount, and read and write it in GetSettings and SetSettings. Once 1.0 has
-        // shipped, adding a field also raises SettingsFormat, so that older builds leave the
-        // new save alone.
+        // SettingCount, and read and write it in GetSettings and SetSettings. Format 1 shipped
+        // publicly in 1.0.0-beta.1, so adding a field also raises SettingsFormat, so that older
+        // builds leave the new save alone (keep a frozen test fixture for every format).
 
-        /// <summary>The settings format this build writes.</summary>
-        public const int SettingsFormat = 1;
+        /// <summary>The settings format this build writes. 2 added easier putting; 3 volume and haptics; 4 showing other players' trails; 5 Fit.</summary>
+        public const int SettingsFormat = 5;
         /// <summary>The PlayerData key of the player's settings.</summary>
         public const string SettingsSaveKey = SaveKeyPrefix + "settings";
         private const int SettingsFormatField = 0;
@@ -571,11 +614,35 @@ namespace Compatible.MiniGolf
         public const int SettingAimGuide = 1;
         /// <summary>1 = the putter's length follows the avatar's size.</summary>
         public const int SettingAutoSize = 2;
-        /// <summary>Putter length when not auto-sized, in millimetres.</summary>
+        /// <summary>
+        /// Putter length when not auto-sized, in millimetres. With a fit (SettingFit) it is the
+        /// length as last fitted or nudged, which builds from before Fit use as a fixed length.
+        /// </summary>
         public const int SettingLength = 3;
         /// <summary>Putter head scale, in thousandths.</summary>
         public const int SettingHeadScale = 4;
-        public const int SettingCount = 5;
+        /// <summary>Easier putting: EasierPuttingOn, EasierPuttingOff or EasierPuttingNotChosen. Added in settings format 2.</summary>
+        public const int SettingEasierPutting = 5;
+        /// <summary>How loud the player hears the game's sounds, in percent (0 to 100). Added in settings format 3.</summary>
+        public const int SettingVolume = 6;
+        /// <summary>1 = VR haptics on. Added in settings format 3.</summary>
+        public const int SettingHaptics = 7;
+        /// <summary>1 = other players' balls draw their trails. Added in settings format 4.</summary>
+        public const int SettingOtherTrails = 8;
+        /// <summary>
+        /// Fit: the putter's length per eye height, in thousandths, so it follows the avatar's
+        /// size; 0 = none (auto, or the fixed SettingLength). Used only when not auto-sized.
+        /// Added in settings format 5.
+        /// </summary>
+        public const int SettingFit = 9;
+        public const int SettingCount = 10;
+
+        /// <summary>Easier putting the player hasn't chosen: on for touch only (GolfPutter.UsesEasierPutting).</summary>
+        public const int EasierPuttingNotChosen = -1;
+        /// <summary>Easier putting chosen off, whatever the input.</summary>
+        public const int EasierPuttingOff = 0;
+        /// <summary>Easier putting chosen on, whatever the input.</summary>
+        public const int EasierPuttingOn = 1;
 
         /// <summary>Settings as saved: the format, then one field per setting.</summary>
         public static string EncodeSettings(int[] settings)
@@ -642,6 +709,109 @@ namespace Compatible.MiniGolf
             return fields;
         }
 
+        // ---- Cosmetic choices (ADR-0005, ADR-0009) ---------------------------
+        // A player's cosmetic choices are one PlayerData string for the whole world, one
+        // Cosmetic ID per catalog slot (GolfCatalog.Slot*), "" where nothing is chosen:
+        //
+        //   format|colour|pattern|trail|putter head
+        //
+        // The save holds what the player chose, not what the world shows: a choice no longer in
+        // the catalog shows the slot's default (GolfCatalog) but stays saved, so it comes back if
+        // the creator restores the entry. Versioned like the settings, with its own format: a
+        // field is only ever added at the end, and adding one raises CosmeticsFormat (keep a
+        // frozen fixture for every format). A save from a newer format still applies the
+        // choices this build knows, but is never overwritten.
+
+        /// <summary>The cosmetics format this build writes.</summary>
+        public const int CosmeticsFormat = 1;
+        /// <summary>The PlayerData key of the player's cosmetic choices.</summary>
+        public const string CosmeticsSaveKey = SaveKeyPrefix + "cosmetics";
+        private const int CosmeticsFormatField = 0;
+        private const int CosmeticsFirstField = 1;
+
+        /// <summary>One choice per slot, nothing chosen: "" in each.</summary>
+        public static string[] NoCosmeticsChosen()
+        {
+            string[] chosen = new string[GolfCatalog.SlotCount];
+            for (int i = 0; i < chosen.Length; i++) chosen[i] = "";
+            return chosen;
+        }
+
+        /// <summary>Choices as a kit holds them: exactly one per slot, "" for any missing (null, or not sent).</summary>
+        public static string[] CosmeticsFrom(string[] ids)
+        {
+            string[] chosen = NoCosmeticsChosen();
+            for (int i = 0; ids != null && i < ids.Length && i < chosen.Length; i++)
+            {
+                if (ids[i] != null) chosen[i] = ids[i];
+            }
+            return chosen;
+        }
+
+        /// <summary>Cosmetic choices as saved: the format, then one Cosmetic ID per slot.</summary>
+        public static string EncodeCosmetics(string[] chosen)
+        {
+            string[] ids = CosmeticsFrom(chosen);
+            string saved = IntText(CosmeticsFormat);
+            for (int i = 0; i < ids.Length; i++) saved += "|" + ids[i];
+            return saved;
+        }
+
+        /// <summary>The choices in a save: nothing chosen in a slot it doesn't hold, or when nothing readable is saved.</summary>
+        public static string[] DecodeCosmetics(string saved)
+        {
+            string[] fields = CosmeticsFields(saved);
+            string[] chosen = NoCosmeticsChosen();
+            if (fields == null) return chosen;
+            for (int i = 0; i < chosen.Length && CosmeticsFirstField + i < fields.Length; i++) chosen[i] = fields[CosmeticsFirstField + i];
+            return chosen;
+        }
+
+        /// <summary>The choices were saved by a newer format: they still apply, but must never be overwritten.</summary>
+        public static bool IsCosmeticsSaveReadOnly(string saved)
+        {
+            string[] fields = CosmeticsFields(saved);
+            return fields != null && ParseInt(fields[CosmeticsFormatField], 0) > CosmeticsFormat;
+        }
+
+        /// <summary>
+        /// What the cosmetics save should hold now. Returns it unchanged when it is read-only or
+        /// already holds these choices (with nothing saved, nothing chosen), so the caller writes
+        /// only when a choice changed.
+        /// </summary>
+        public static string NextCosmeticsSave(string saved, string[] chosen)
+        {
+            if (saved == null) saved = "";
+            if (IsCosmeticsSaveReadOnly(saved)) return saved;
+            string[] held = DecodeCosmetics(saved);
+            string[] wanted = CosmeticsFrom(chosen);
+            for (int i = 0; i < held.Length; i++)
+            {
+                if (held[i] != wanted[i]) return EncodeCosmetics(wanted);
+            }
+            return saved;
+        }
+
+        /// <summary>The same choice in every slot (missing ones read as nothing chosen).</summary>
+        public static bool SameCosmetics(string[] a, string[] b)
+        {
+            string[] x = CosmeticsFrom(a), y = CosmeticsFrom(b);
+            for (int i = 0; i < x.Length; i++)
+            {
+                if (x[i] != y[i]) return false;
+            }
+            return true;
+        }
+
+        /// <summary>A cosmetics save's fields, or null when it isn't a readable save.</summary>
+        private static string[] CosmeticsFields(string saved)
+        {
+            if (saved == null || saved.Length == 0) return null;
+            string[] fields = saved.Split('|');
+            if (ParseInt(fields[CosmeticsFormatField], 0) < 1) return null;
+            return fields;
+        }
+
         /// <summary>This kit's settings, in the units they are saved in.</summary>
         public int[] GetSettings()
         {
@@ -651,6 +821,11 @@ namespace Compatible.MiniGolf
             settings[SettingAutoSize] = autoSize ? 1 : 0;
             settings[SettingLength] = Mathf.RoundToInt(manualLength * 1000f);
             settings[SettingHeadScale] = Mathf.RoundToInt(headScale * 1000f);
+            settings[SettingEasierPutting] = easierPutting;
+            settings[SettingVolume] = Mathf.RoundToInt(volume * 100f);
+            settings[SettingHaptics] = haptics ? 1 : 0;
+            settings[SettingOtherTrails] = showOtherTrails ? 1 : 0;
+            settings[SettingFit] = Mathf.RoundToInt(fitPerEyeHeight * 1000f);
             return settings;
         }
 
@@ -666,12 +841,73 @@ namespace Compatible.MiniGolf
             autoSize = settings[SettingAutoSize] != 0;
             manualLength = settings[SettingLength] / 1000f;
             headScale = settings[SettingHeadScale] / 1000f;
+            easierPutting = ChosenEasierPutting(settings[SettingEasierPutting]);
+            volume = Mathf.Clamp01(settings[SettingVolume] / 100f);
+            haptics = settings[SettingHaptics] != 0;
+            showOtherTrails = settings[SettingOtherTrails] != 0;
+            fitPerEyeHeight = settings[SettingFit] > 0 ? settings[SettingFit] / 1000f : 0f;
+            TellManagerLocalSettings();
             if (manager != null)
             {
                 manualLength = Mathf.Clamp(manualLength, manager.minLength, manager.maxLength);
                 headScale = Mathf.Clamp(headScale, manager.minHeadScale, manager.maxHeadScale);
             }
             _ApplyPutterSize();
+            if (putter != null) putter._RefreshPuttingMethod();
+        }
+
+        // ---- Haptics (ADR-0005) --------------------------------------------
+        // VR only: putt contact (stronger for harder putts), rack ticks and panel presses. A
+        // pulse is (seconds, amplitude 0 to 1, frequency in Hz), as PlayHapticEventInHand takes it.
+
+        /// <summary>Haptics play: the player is in VR (the only input with controllers to buzz) and has them on.</summary>
+        public static bool PlaysHaptics(bool inVR, bool hapticsOn)
+        {
+            return inVR && hapticsOn;
+        }
+
+        /// <summary>The putter-hand pulse for a putt of this strength (0 to 1, GolfSoundSet.StrengthOf).</summary>
+        public static Vector3 PuttPulse(float strength)
+        {
+            float s = Mathf.Clamp01(strength);
+            return new Vector3(Mathf.Lerp(0.02f, 0.08f, s), Mathf.Lerp(0.25f, 1f, s), 320f);
+        }
+
+        /// <summary>The tick when the putter is taken from or put back on the rack.</summary>
+        public static Vector3 RackPulse()
+        {
+            return new Vector3(0.02f, 0.5f, 200f);
+        }
+
+        /// <summary>The tick when a panel button is pressed.</summary>
+        public static Vector3 PressPulse()
+        {
+            return new Vector3(0.015f, 0.35f, 250f);
+        }
+
+        /// <summary>The volume one step (1 louder, -1 quieter) from this one, in tenths from silent (0) to full (1).</summary>
+        public static float SteppedVolume(float current, int step)
+        {
+            int tenths = step > 0 ? Mathf.FloorToInt(current * 10f + 0.001f) + 1 : Mathf.CeilToInt(current * 10f - 0.001f) - 1;
+            return Mathf.Clamp(tenths, 0, 10) / 10f;
+        }
+
+        /// <summary>
+        /// Owner: the settings that change how the local player's whole game plays out for them
+        /// (what they hear, whose trails they see) are kept on the manager, where every kit reads them.
+        /// </summary>
+        private void TellManagerLocalSettings()
+        {
+            if (!isOwner || manager == null) return;
+            manager.SetListenerVolume(volume);
+            manager.SetShowOtherTrails(showOtherTrails);
+        }
+
+        /// <summary>An easier putting setting as one of its three values (any other on counts as on).</summary>
+        private static int ChosenEasierPutting(int value)
+        {
+            if (value < 0) return EasierPuttingNotChosen;
+            return value == EasierPuttingOff ? EasierPuttingOff : EasierPuttingOn;
         }
 
         // Numbers are written and read with a plain '-' whatever the player's locale, since
@@ -703,6 +939,11 @@ namespace Compatible.MiniGolf
             ownerKnown = true;
             isOwner = ownerPlayer.isLocal;
             ownerName = ownerPlayer.displayName;
+            if (isOwner && !ownerChecking)
+            {
+                ownerChecking = true;
+                SendCustomEventDelayedSeconds(nameof(_OwnerCheck), LeftAloneCheckSeconds);
+            }
         }
 
         public string GetOwnerName() { return ownerName; }
@@ -711,10 +952,10 @@ namespace Compatible.MiniGolf
         {
             InitOwner();
             KeepDefaultSettings();
+            ApplyCosmetics();
             if (ball != null)
             {
                 ball.SetPuppet(!isOwner);
-                ball.SetColour(ownerPlayer != null ? ownerPlayer.playerId : 0);
                 if (!IsRoundActive()) ball._Hide();
             }
             if (putter != null)
@@ -725,6 +966,7 @@ namespace Compatible.MiniGolf
             if (statusRoot != null) statusRoot.gameObject.SetActive(false);
             if (isOwner)
             {
+                TellManagerLocalSettings();
                 PlacePutter();
                 SyncNow();
             }
@@ -811,6 +1053,7 @@ namespace Compatible.MiniGolf
             if (!isOwner || manager == null) return;
             GolfCourse from = rackCourse;
             rackCourse = null;
+            if (from != null) RackFeedback(from);
             if (from == null)
             {
                 // Not from a rack: from beside the ball, or in a world whose courses have none.
@@ -826,7 +1069,10 @@ namespace Compatible.MiniGolf
         /// <summary>The owner let go of the putter: it goes where it belongs.</summary>
         public void _OnPutterDropped()
         {
+            GolfCourse before = rackCourse;
             PlacePutter();
+            // Let go out of a round: it goes back on the rack, and the player hears and feels it.
+            if (rackCourse != null && rackCourse != before) RackFeedback(rackCourse);
         }
 
         /// <summary>Owner: put the putter where it belongs, unless it is in the hand.</summary>
@@ -889,7 +1135,9 @@ namespace Compatible.MiniGolf
             sStrokeId++;
             sStrokeStart = start;
             sStrokeVel = velocity;
+            sStrokeServerTime = Networking.GetServerTimeInSeconds();
             sBallState = BallMoving;
+            if (putter != null && manager != null) Pulse(putter.GetHand(), PuttPulse(manager.PuttStrength(velocity)));
             ApplyRoundEvent(EventPutt);
         }
 
@@ -907,6 +1155,9 @@ namespace Compatible.MiniGolf
             if (!isOwner || IsHoleFinished()) return;
             ApplyRoundEvent(EventSkip);
         }
+
+        // A skip moving on to the next hole (or finishing the round): it plays only its click.
+        private bool skipping;
 
         /// <summary>
         /// Abandon the round: it leaves the course (ball hidden for everyone) and is kept as
@@ -954,6 +1205,8 @@ namespace Compatible.MiniGolf
             if (RestartsStrokeClock(before, round)) lastStrokeTime = Time.time;
             // What this step did; applying it can step the round again (BeginHole on a hole with no tee).
             int[] stepped = round;
+            int sound = GolfSoundSet.RoundSound(roundEvent, stepped, skipping);
+            if (sound != GolfSoundSet.SoundNone) PlayResult(sound);
 
             if (HasOutcome(stepped, OutcomeRoundAbandoned)) LeaveCourse();
             else if (HasOutcome(stepped, OutcomeRoundFinished)) EndRound();
@@ -969,8 +1222,14 @@ namespace Compatible.MiniGolf
             if (HasOutcome(stepped, OutcomeSaveNow)) SaveCourse();
 
             if (!HasOutcome(stepped, OutcomeHoleFinished)) return;
+            ball._HoleFinished();   // its flag shows again, even with the ball still beside the cup
             // A skip moves on at once; a sink or the max-stroke cap waits a moment.
-            if (roundEvent == EventSkip) _AdvanceHole();
+            if (roundEvent == EventSkip)
+            {
+                skipping = true;
+                _AdvanceHole();
+                skipping = false;
+            }
             else
             {
                 queuedAdvances++;
@@ -1039,20 +1298,157 @@ namespace Compatible.MiniGolf
             SaveSettings();
         }
 
+        /// <summary>Easier putting as saved: EasierPuttingOn, EasierPuttingOff or EasierPuttingNotChosen.</summary>
+        public int GetEasierPutting() { return easierPutting; }
+
+        /// <summary>Whether easier putting is on for the input the local player uses now.</summary>
+        public bool UsesEasierPutting()
+        {
+            return GolfPutter.UsesEasierPutting(easierPutting, CurrentInput());
+        }
+
+        /// <summary>The local player's input now (GolfPutter.Input*), as the putter reads it.</summary>
+        private int CurrentInput()
+        {
+            return putter != null ? putter.CurrentInput() : GolfPutter.InputDesktop;
+        }
+
+        /// <summary>
+        /// Panel button: switch easier putting from what the player has with their input now, and
+        /// keep that choice (on touch, where it is always on, nothing changes).
+        /// </summary>
+        public void _ToggleEasierPutting()
+        {
+            if (!isOwner) return;
+            easierPutting = GolfPutter.ToggledEasierPutting(easierPutting, CurrentInput());
+            SaveSettings();
+            if (putter != null) putter._RefreshPuttingMethod();
+        }
+
+        /// <summary>Panel button: the volume one step louder (1) or quieter (-1).</summary>
+        public void StepVolume(int step)
+        {
+            volume = SteppedVolume(volume, step);
+            if (isOwner && manager != null) manager.SetListenerVolume(volume);
+            SaveSettings();
+        }
+
+        /// <summary>Panel button: VR haptics on or off.</summary>
+        public void _ToggleHaptics()
+        {
+            haptics = !haptics;
+            SaveSettings();
+        }
+
+        /// <summary>Panel button: show or hide other players' trails (from their next putt).</summary>
+        public void _ToggleOtherTrails()
+        {
+            if (!isOwner) return;
+            showOtherTrails = !showOtherTrails;
+            if (manager != null) manager.SetShowOtherTrails(showOtherTrails);
+            SaveSettings();
+        }
+
+        /// <summary>Panel button: the putter back to the world's Auto length (half the eye height by default), dropping any fit.</summary>
         public void _SetAutoSize()
         {
             autoSize = true;
+            fitPerEyeHeight = 0f;
             _ApplyPutterSize();
             SaveSettings();
         }
 
+        /// <summary>
+        /// Panel button: the putter this much longer (or shorter, below 0), within the world's
+        /// limits. The new length is kept as a share of eye height, like a fit, so it still
+        /// follows the avatar's size.
+        /// </summary>
         public void NudgeLength(float delta)
         {
-            if (autoSize && putter != null) manualLength = putter.GetLength();
+            if (manager == null) return;
+            float current = putter != null ? putter.GetLength() : manualLength;
             autoSize = false;
-            manualLength = Mathf.Clamp(manualLength + delta, manager.minLength, manager.maxLength);
+            manualLength = Mathf.Clamp(current + delta, manager.minLength, manager.maxLength);
+            fitPerEyeHeight = GolfPutter.NudgedLengthPerEyeHeight(current, delta, LocalEyeHeight(), manager.minLength, manager.maxLength);
             _ApplyPutterSize();
             SaveSettings();
+        }
+
+        // ---- Fit -------------------------------------------------------------
+        // Fit counts down so the player can put their hand where they grip the putter, sitting
+        // or standing, then sets the length from that hand's height above their feet and where
+        // it holds the putter (GolfPutter.FitLength: the fixed grip, or in VR where they grabbed
+        // the putter they hold), kept as a share of eye height so it follows the avatar. The
+        // countdown is a few one-off delayed events, nothing per frame; the station shows it.
+
+        /// <summary>Seconds Fit counts down before it measures the hand.</summary>
+        public const int FitCountdownSeconds = 3;
+        /// <summary>How long the station says what Fit did, seconds.</summary>
+        private const float FitResultSeconds = 6f;
+        private int fitSecondsLeft;
+        // What the last fit did: the length it set, -1 if it couldn't measure, 0 nothing to say.
+        private float fitResult;
+        private float fitResultUntil;
+
+        /// <summary>Panel button: start Fit's countdown (a press while it counts does nothing).</summary>
+        public void _StartFit()
+        {
+            if (!isOwner || fitSecondsLeft > 0) return;
+            fitSecondsLeft = FitCountdownSeconds;
+            fitResult = 0f;
+            SendCustomEventDelayedSeconds(nameof(_FitTick), 1f);
+        }
+
+        /// <summary>One second of Fit's countdown; at the end, measure the hand.</summary>
+        public void _FitTick()
+        {
+            if (fitSecondsLeft <= 0) return;
+            fitSecondsLeft--;
+            if (fitSecondsLeft > 0)
+            {
+                SendCustomEventDelayedSeconds(nameof(_FitTick), 1f);
+                return;
+            }
+            FitToHand();
+        }
+
+        /// <summary>Seconds left in Fit's countdown, 0 when it isn't counting.</summary>
+        public int GetFitSecondsLeft() { return fitSecondsLeft; }
+
+        /// <summary>What the last fit did, while the station still shows it: the length it set, -1 if it couldn't measure, else 0.</summary>
+        public float GetFitResult() { return Time.time < fitResultUntil ? fitResult : 0f; }
+
+        /// <summary>Owner: set the putter's length from the hand Fit measures (GolfPutter.FitHandHeight) and save it.</summary>
+        private void FitToHand()
+        {
+            fitResultUntil = Time.time + FitResultSeconds;
+            fitResult = -1f;
+            VRCPlayerApi local = Networking.LocalPlayer;
+            if (local == null || manager == null || putter == null) return;
+            float feet = local.GetPosition().y;
+            float left = local.GetTrackingData(VRCPlayerApi.TrackingDataType.LeftHand).position.y - feet;
+            float right = local.GetTrackingData(VRCPlayerApi.TrackingDataType.RightHand).position.y - feet;
+            int holding = putter.IsHeld() ? (int)putter.GetHand() : GolfPutter.HandNone;
+            float lean = local.IsUserInVR() ? GolfPutter.VRLeanDegrees : 0f;
+            float length = GolfPutter.FitLength(GolfPutter.FitHandHeight(left, right, holding), putter.GetFitGripFromTop(), lean);
+            float fit = GolfPutter.LengthPerEyeHeight(length, local.GetAvatarEyeHeightAsMeters());
+            if (fit <= 0f) return;
+
+            autoSize = false;
+            fitPerEyeHeight = fit;
+            _ApplyPutterSize();
+            manualLength = putter.GetLength();   // what a build from before Fit shows
+            fitResult = manualLength;
+            SaveSettings();
+        }
+
+        /// <summary>The fit as a share of eye height, for the putter's length (0 = none).</summary>
+        public float GetFitPerEyeHeight() { return fitPerEyeHeight; }
+
+        private static float LocalEyeHeight()
+        {
+            VRCPlayerApi local = Networking.LocalPlayer;
+            return local != null ? local.GetAvatarEyeHeightAsMeters() : 0f;
         }
 
         public void NudgeHeadScale(float delta)
@@ -1072,6 +1468,104 @@ namespace Compatible.MiniGolf
             sHeadScale = putter.GetHeadScale();
             SyncNow();
             PlacePutter();   // a standing putter of a new length still stands on its head
+        }
+
+        // ---- Cosmetics -----------------------------------------------------
+        // The owner picks; the choice is saved at once and synced, and every copy of the kit
+        // shows it through the world's catalog (a choice the catalog doesn't have shows the
+        // slot's default, without touching the save).
+
+        // The choices as saved: one Cosmetic ID per slot, "" where nothing is chosen
+        // (GolfCatalog.SlotCount entries; U# can't call a method in a field initializer).
+        private string[] cosmetics = new string[] { "", "", "", "" };
+        // The owner picked before their saved data loaded: that pick wins over the old save.
+        private bool pickedBeforeRestore;
+        // The player id the automatic colour was worked out from (-1: not yet).
+        private int appliedPlayerId = -1;
+        private Color ballColour = new Color(1f, 1f, 1f, 1f);
+        private Texture2D ballPattern;
+        private GameObject headArt;
+
+        /// <summary>The colour a choice shows: through the catalog, or the automatic colour in a world without one.</summary>
+        public static Color ChosenColour(GolfCatalog catalog, string[] chosen, int playerId)
+        {
+            string id = CosmeticsFrom(chosen)[GolfCatalog.SlotColour];
+            return catalog != null ? catalog.ColourOf(id, playerId) : GolfCatalog.AutomaticColour(playerId);
+        }
+
+        /// <summary>The pattern's mask a choice shows, or null for Plain (and in a world without a catalog).</summary>
+        public static Texture2D ChosenPattern(GolfCatalog catalog, string[] chosen)
+        {
+            return catalog != null ? catalog.PatternOf(CosmeticsFrom(chosen)[GolfCatalog.SlotPattern]) : null;
+        }
+
+        /// <summary>
+        /// The trail's art a choice shows, or null when it draws no trail: No trail, a choice the catalog doesn't
+        /// have, a world without a catalog, or a world with the trail slot off (the choice stays saved).
+        /// </summary>
+        public static GameObject ChosenTrail(GolfCatalog catalog, string[] chosen, bool worldAllowsTrails)
+        {
+            if (catalog == null || !worldAllowsTrails) return null;
+            return catalog.TrailOf(CosmeticsFrom(chosen)[GolfCatalog.SlotTrail]);
+        }
+
+        /// <summary>The head's art a choice shows, or null for the putter's own standard head (and in a world without a catalog).</summary>
+        public static GameObject ChosenHead(GolfCatalog catalog, string[] chosen)
+        {
+            return catalog != null ? catalog.HeadOf(CosmeticsFrom(chosen)[GolfCatalog.SlotHead]) : null;
+        }
+
+        private GolfCatalog Catalog() { return manager != null ? manager.catalog : null; }
+
+        /// <summary>The ball's colour as everyone sees it (the scoreboard's dot).</summary>
+        public Color GetBallColour() { return ballColour; }
+
+        /// <summary>The ball's pattern mask, or null for Plain.</summary>
+        public Texture2D GetBallPattern() { return ballPattern; }
+
+        /// <summary>The Cosmetic ID chosen in a slot (GolfCatalog.Slot*), "" if none.</summary>
+        public string GetCosmetic(int slot)
+        {
+            return slot >= 0 && slot < cosmetics.Length ? cosmetics[slot] : "";
+        }
+
+        /// <summary>Owner, from the cosmetics page: pick the next (step 1) or previous (-1) entry in a slot.</summary>
+        public void _StepCosmetic(int slot, int step)
+        {
+            GolfCatalog catalog = Catalog();
+            if (!isOwner || catalog == null || slot < 0 || slot >= GolfCatalog.SlotCount) return;
+            cosmetics[slot] = GolfCatalog.SteppedId(catalog.SlotIds(slot), cosmetics[slot], step);
+            if (!dataRestored) pickedBeforeRestore = true;
+            ApplyCosmetics();
+            SaveCosmetics();
+            SyncNow();
+        }
+
+        /// <summary>Show the choices on this copy of the kit.</summary>
+        private void ApplyCosmetics()
+        {
+            int playerId = OwnerPlayerId();
+            appliedPlayerId = playerId;
+            GolfCatalog catalog = Catalog();
+            ballColour = ChosenColour(catalog, cosmetics, playerId < 0 ? 0 : playerId);
+            ballPattern = ChosenPattern(catalog, cosmetics);
+            if (ball != null)
+            {
+                ball.SetLook(ballColour, ballPattern);
+                ball.SetTrail(ChosenTrail(catalog, cosmetics, manager != null && manager.allowTrails), ballColour);
+            }
+            headArt = ChosenHead(catalog, cosmetics);
+            if (putter != null) putter.SetHead(headArt, ballColour);
+        }
+
+        /// <summary>The art of the putter head the player shows, or null for the standard head (the start station's preview).</summary>
+        public GameObject GetHeadArt() { return headArt; }
+
+        /// <summary>The owner's player id, or -1 while VRChat hasn't said who owns this kit.</summary>
+        private int OwnerPlayerId()
+        {
+            InitOwner();
+            return ownerPlayer != null && Utilities.IsValid(ownerPlayer) ? ownerPlayer.playerId : -1;
         }
 
         // ---- Events from the ball -----------------------------------------
@@ -1105,7 +1599,53 @@ namespace Compatible.MiniGolf
         public void _OnPuppetRest()
         {
             if (isOwner) return;
-            if (sBallState == BallAtRest) ball.SnapTo(sRestPos);
+            if (sBallState != BallAtRest) return;
+            if (AwaitingPushReport())
+            {
+                // A moving piece pushed this copy of a resting ball. It pushed the owner's too, and
+                // the owner reports where that came to rest: wait for the report, and go back to
+                // the last rest spot if none comes.
+                WaitToCorrectRest();
+                return;
+            }
+            SnapToRest();
+        }
+
+        /// <summary>Seconds a remote copy waits at the end of a replay or push for the owner's rest spot.</summary>
+        private const float RestCorrectionWaitSeconds = 4f;
+        // The rest spot this remote copy was last put at.
+        private Vector3 snappedRest;
+
+        private void WaitToCorrectRest()
+        {
+            pendingRestCorrection = true;
+            queuedRestDeadlines++;
+            SendCustomEventDelayedSeconds(nameof(_RestCorrectionDue), RestCorrectionWaitSeconds);
+        }
+
+        /// <summary>Remote copies: the wait for the owner's rest spot ran out; snap to the last one reported.</summary>
+        public void _RestCorrectionDue()
+        {
+            queuedRestDeadlines--;
+            if (queuedRestDeadlines > 0) return;   // a later wait began since: its own deadline counts
+            if (pendingRestCorrection) SnapToRest();
+        }
+
+        /// <summary>Remote copies: rest where the owner says, now.</summary>
+        private void SnapToRest()
+        {
+            pendingRestCorrection = false;
+            ball.SnapTo(sRestPos);
+            snappedRest = sRestPos;
+        }
+
+        /// <summary>
+        /// Remote copies: a moving piece pushed this copy, and the owner hasn't yet reported a new
+        /// rest spot since this copy was last put at one.
+        /// </summary>
+        private bool AwaitingPushReport()
+        {
+            return ball.WasPushed() && sRestPos == snappedRest;
         }
 
         // ---- Saved rounds and personal bests (VRChat PlayerData) ------------
@@ -1127,6 +1667,7 @@ namespace Compatible.MiniGolf
             KeepDefaultSettings();
             dataRestored = true;
             RestoreSettings();
+            RestoreCosmetics();
         }
 
         /// <summary>The save under this key as stored, or "" if there is none (or it isn't loaded yet).</summary>
@@ -1168,6 +1709,31 @@ namespace Compatible.MiniGolf
             string saved = ReadSave(SettingsSaveKey);
             string next = NextSettingsSave(saved, GetSettings(), defaultSettings);
             if (next != saved) PlayerData.SetString(SettingsSaveKey, next);
+        }
+
+        /// <summary>Owner: show and sync the cosmetic choices saved on an earlier visit, if any.</summary>
+        private void RestoreCosmetics()
+        {
+            if (pickedBeforeRestore)
+            {
+                // Picked while the save was still loading: keep the pick, and save it now.
+                SaveCosmetics();
+                return;
+            }
+            string saved = ReadSave(CosmeticsSaveKey);
+            if (saved.Length == 0) return;
+            cosmetics = DecodeCosmetics(saved);
+            ApplyCosmetics();
+            SyncNow();
+        }
+
+        /// <summary>Owner: write the cosmetic choices, if they changed from what is saved.</summary>
+        private void SaveCosmetics()
+        {
+            if (!isOwner || !dataRestored) return;
+            string saved = ReadSave(CosmeticsSaveKey);
+            string next = NextCosmeticsSave(saved, cosmetics);
+            if (next != saved) PlayerData.SetString(CosmeticsSaveKey, next);
         }
 
         /// <summary>The player has a saved round on this course that they can resume.</summary>
@@ -1237,12 +1803,34 @@ namespace Compatible.MiniGolf
             if (!isOwner) return;
             sCourse = manager != null ? manager.GetCourseIndex(course) : -1;
             sRound = round;
+            sCosmetics = CosmeticsFrom(cosmetics);
             RequestSerialization();
+            TellScoreboards();
+        }
+
+        /// <summary>
+        /// The round, scores or look may have changed: the scoreboards of the course this kit is on
+        /// redraw (and of the course it just left, which drops or updates its row). The boards read
+        /// the kits only then, never per frame.
+        /// </summary>
+        private void TellScoreboards()
+        {
+            if (scoreboardCourse != null && scoreboardCourse != course) scoreboardCourse._ScoresChanged();
+            scoreboardCourse = course;
+            if (course != null) course._ScoresChanged();
         }
 
         public override void OnDeserialization()
         {
             if (isOwner) return;
+
+            // Cosmetics: a late joiner gets them with the first sync, like everything else. The
+            // automatic colour is worked out again once the owner's player id is known.
+            if (!SameCosmetics(sCosmetics, cosmetics) || OwnerPlayerId() != appliedPlayerId)
+            {
+                cosmetics = CosmeticsFrom(sCosmetics);
+                ApplyCosmetics();
+            }
 
             // Round and hole
             course = (manager != null && sCourse >= 0 && manager.courses != null && sCourse < manager.courses.Length)
@@ -1264,30 +1852,38 @@ namespace Compatible.MiniGolf
                 {
                     appliedStrokeId = sStrokeId;
                     ball.PlaceCentreAt(sStrokeStart);
-                    ball.Strike(sStrokeVel);
+                    // Within the replay distance the putt rolls here too: struck a moment ago on the
+                    // owner's screen, it catches up so the moving pieces line up. Farther away it
+                    // waits where it was putted from and appears at its rest spot (ADR-0008).
+                    replayedStroke = ball.PlaysOutHere();
+                    if (replayedStroke) ball.Replay(sStrokeVel, GolfBall.ReplayBehind(sStrokeServerTime, Networking.GetServerTimeInSeconds()));
                 }
                 pendingRestCorrection = false;
             }
             else if (sBallState == BallAtRest)
             {
+                if (sStrokeId != appliedStrokeId) replayedStroke = false;   // a putt this copy never saw roll
                 appliedStrokeId = sStrokeId;
-                if (ball.IsMovingNow())
-                {
-                    // Let the replay finish, then correct; give up after a few seconds.
-                    pendingRestCorrection = true;
-                    restCorrectionDeadline = Time.time + 4f;
-                }
-                else
-                {
-                    ball.SnapTo(sRestPos);
-                }
+                // Let a replay or push finish, then correct; give up after a few seconds. A pushed
+                // copy already at rest keeps waiting for the owner's report of its own push.
+                if (ball.IsMovingNow()) WaitToCorrectRest();
+                else if (!(pendingRestCorrection && AwaitingPushReport())) SnapToRest();
             }
             else if (sBallState == BallSunk)
             {
+                if (sStrokeId != appliedStrokeId) replayedStroke = false;
                 appliedStrokeId = sStrokeId;
+                // Dropped in where the replay sank it, or, for a putt this copy didn't replay (too far
+                // away, sunk before a late joiner arrived, or a replay that ended elsewhere), appearing
+                // at the cup and dropping in (GolfBall.SinkDropFrom), rather than sliding across the green.
                 if (!ball.IsSunk()) ball._ForceSink();
                 pendingRestCorrection = false;
             }
+
+            // The owner's game reported a sink: the cup drop sounds here now, never from the replay,
+            // and only where the putt was replayed: a ball beyond the replay distance drops in silently.
+            if (replayedStroke && GolfSoundSet.PlaysCupDropOnReport(seenBallState, sBallState)) ball.PlaySound(GolfSoundSet.SoundCupDrop, 1f, 1f);
+            seenBallState = sBallState;
 
             // Putter: its size, and shown only during the owner's round (not on a rack)
             if (putter != null)
@@ -1297,37 +1893,126 @@ namespace Compatible.MiniGolf
             }
 
             UpdateStatus();
+            TellScoreboards();
         }
 
-        // ---- Per-frame -----------------------------------------------------
+        // ---- Sound and haptics ------------------------------------------------
+        // Ball sounds play at the ball (GolfBall.PlaySound) for everyone nearby. The owner's
+        // results play at their head, and a click or the rack where it happened, for them only.
 
-        private void LateUpdate()
+        // The last ball state this copy got from the owner, to hear each sink once (observers).
+        private int seenBallState = GolfSoundSet.NoBallStateSeen;
+
+        /// <summary>The sound set this kit's round plays: its course's own, or the world's; null when there is none.</summary>
+        public GolfSoundSet GetSoundSet()
         {
-            if (pendingRestCorrection && Time.time > restCorrectionDeadline)
-            {
-                pendingRestCorrection = false;
-                ball.SnapTo(sRestPos);
-            }
+            return SoundSetOf(course);
+        }
 
-            // Owner: a round left alone too long is abandoned, and a putter still held is let go
-            // back to the rack (taking it from there resumes the round). Out of a round, the
-            // putter moves to whichever course's rack the player is nearest.
-            if (isOwner && Time.time >= nextLeftAloneCheck)
-            {
-                nextLeftAloneCheck = Time.time + LeftAloneCheckSeconds;
-                if (IsRoundLeftAlone(round, lastStrokeTime, Time.time))
-                {
-                    _AbandonRound();
-                    if (putter != null) putter._Release();
-                }
-                else if (rackCourse != null && manager != null)
-                {
-                    GolfCourse nearest = manager.GetCourseWithNearestRack(OwnerPosition());
-                    if (nearest != rackCourse) RackPutter(nearest);
-                }
-            }
+        /// <summary>How far this kit's ball sounds carry, metres: its course's falloff.</summary>
+        public float GetSoundFalloff()
+        {
+            return FalloffOf(course);
+        }
 
-            if (statusRoot == null || !statusRoot.gameObject.activeSelf) return;
+        private static float FalloffOf(GolfCourse c)
+        {
+            return c != null ? c.soundFalloff : GolfCourse.DefaultSoundFalloff;
+        }
+
+        private GolfSoundSet SoundSetOf(GolfCourse c)
+        {
+            return GolfSoundSet.ActiveSet(c != null ? c.soundSet : null, manager != null ? manager.soundSet : null);
+        }
+
+        /// <summary>Owner: a result sound, at their head.</summary>
+        private void PlayResult(int sound)
+        {
+            if (!isOwner || resultAudio == null || manager == null) return;
+            GolfSoundSet set = GetSoundSet();
+            if (set != null) set.Play(resultAudio, sound, manager.LoudnessFor(1f), 1f);
+        }
+
+        /// <summary>Owner: a sound only they hear, at a spot in the world, with that course's sounds (a panel's click, the rack).</summary>
+        public void PlayLocalSound(int sound, Vector3 at, GolfCourse onCourse)
+        {
+            if (!isOwner || localAudio == null || manager == null) return;
+            GolfSoundSet set = SoundSetOf(onCourse);
+            if (set == null) return;
+            localAudio.transform.position = at;
+            localAudio.maxDistance = FalloffOf(onCourse);
+            set.Play(localAudio, sound, manager.LoudnessFor(1f), 1f);
+        }
+
+        /// <summary>Owner: they pressed a panel button there: its click, and a tick in the hand that pressed it.</summary>
+        public void PlayPressFeedback(Vector3 at, GolfCourse onCourse)
+        {
+            PlayLocalSound(GolfSoundSet.SoundClick, at, onCourse);
+            // Which hand pressed is known from its Use press, which may come after the press itself.
+            SendCustomEventDelayedFrames(nameof(_PressHaptic), 1);
+        }
+
+        /// <summary>The tick for a panel press, a frame after it.</summary>
+        public void _PressHaptic()
+        {
+            if (manager != null) Pulse(manager.GetPressingHand(), PressPulse());
+        }
+
+        /// <summary>Owner: the putter came off or went back on a course's rack.</summary>
+        private void RackFeedback(GolfCourse c)
+        {
+            if (c == null || c.putterRack == null) return;
+            PlayLocalSound(GolfSoundSet.SoundRack, c.putterRack.position, c);
+            if (putter != null) Pulse(putter.GetHand(), RackPulse());
+        }
+
+        /// <summary>Owner, in VR with haptics on: a pulse (PuttPulse, RackPulse, PressPulse) in one hand.</summary>
+        private void Pulse(VRC_Pickup.PickupHand hand, Vector3 pulse)
+        {
+            if (!isOwner || hand == VRC_Pickup.PickupHand.None) return;
+            VRCPlayerApi local = Networking.LocalPlayer;
+            if (local == null || !PlaysHaptics(local.IsUserInVR(), haptics)) return;
+            local.PlayHapticEventInHand(hand, pulse.x, pulse.y, pulse.z);
+        }
+
+        // ---- Timers (no per-frame work while idle) ---------------------------
+        // The kit has no per-frame event: Udon would call it every frame for every player's kit,
+        // in a round or not. What it does over time runs on timers instead, and only while needed.
+
+        /// <summary>
+        /// Owner, once a second: a round left alone too long is abandoned, and a putter still held
+        /// is let go back to the rack (taking it from there resumes the round). Out of a round, the
+        /// putter moves to whichever course's rack the player is nearest.
+        /// </summary>
+        public void _OwnerCheck()
+        {
+            if (!isOwner)
+            {
+                ownerChecking = false;
+                return;
+            }
+            SendCustomEventDelayedSeconds(nameof(_OwnerCheck), LeftAloneCheckSeconds);
+            if (IsRoundLeftAlone(round, lastStrokeTime, Time.time))
+            {
+                _AbandonRound();
+                if (putter != null) putter._Release();
+            }
+            else if (rackCourse != null && manager != null)
+            {
+                GolfCourse nearest = manager.GetCourseWithNearestRack(OwnerPosition());
+                if (nearest != rackCourse) RackPutter(nearest);
+            }
+        }
+
+        /// <summary>While the status label is shown: keep it above the ball, facing the local player, each frame.</summary>
+        public void _FollowStatus()
+        {
+            if (statusRoot == null || !statusRoot.gameObject.activeSelf)
+            {
+                statusFollowing = false;
+                return;
+            }
+            SendCustomEventDelayedFrames(nameof(_FollowStatus), 1, EventTiming.LateUpdate);
             if (!ball.gameObject.activeSelf) return;
             Vector3 p = ball.GetCentre() + Vector3.up * statusHeight;
             statusRoot.position = p;
@@ -1341,10 +2026,16 @@ namespace Compatible.MiniGolf
 
         // ---- Status display ------------------------------------------------
 
+        /// <summary>The status label shows above the ball while a round is under way on a course; an idle kit's never does.</summary>
+        public static bool ShowsStatus(int[] round, bool onCourse)
+        {
+            return onCourse && IsRoundUnderWay(round);
+        }
+
         private void UpdateStatus()
         {
             if (statusText == null || statusRoot == null) return;
-            if (!IsRoundActive() || course == null)
+            if (!ShowsStatus(round, course != null))
             {
                 if (course != null && RoundHoleCount(round) > 0)
                 {
@@ -1358,6 +2049,11 @@ namespace Compatible.MiniGolf
                 return;
             }
             statusRoot.gameObject.SetActive(true);
+            if (!statusFollowing)
+            {
+                statusFollowing = true;
+                _FollowStatus();
+            }
             GolfHole hole = GetCurrentHole();
             int par = hole != null ? hole.par : 0;
             int holeIndex = GetHoleIndex();

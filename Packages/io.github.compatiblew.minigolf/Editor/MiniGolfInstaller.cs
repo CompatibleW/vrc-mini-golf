@@ -10,14 +10,11 @@ namespace Compatible.MiniGolf.Editor
 {
     /// <summary>
     /// The installer: Tools > VRC Mini Golf > Add to Scene. In a scene with no golf manager it
-    /// places the manager, the player kit template and a course you can play in ClientSim straight
+    /// places the manager, the player kit template, the catalog and a course you can play in ClientSim straight
     /// away; in a scene that has one, it adds only another course.
     /// </summary>
     public static class MiniGolfInstaller
     {
-        // Used until package.json has a documentationUrl (#48), which points at the installed version's docs.
-        private const string FallbackDocsUrl = "https://github.com/CompatibleW/vrc-mini-golf";
-
         private const float GreenTop = 0.05f;      // a piece's green, above its base
         private const float LaneLength = 5f;
         private const float CourseGap = 3f;
@@ -42,11 +39,13 @@ namespace Compatible.MiniGolf.Editor
             if (openGettingStarted) Application.OpenURL(GettingStartedUrl());
         }
 
-        /// <summary>Getting started for the installed version: the package's documentation link.</summary>
+        /// <summary>Getting started: the package's documentation link (the published page when the package can't be found).</summary>
         public static string GettingStartedUrl()
         {
             var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(MiniGolfInstaller).Assembly);
-            return package != null && !string.IsNullOrEmpty(package.documentationUrl) ? package.documentationUrl : FallbackDocsUrl;
+            return package != null && !string.IsNullOrEmpty(package.documentationUrl)
+                ? package.documentationUrl
+                : MiniGolfDocs.PageUrl(MiniGolfDocs.GettingStartedPage);
         }
 
         private static string ConfirmationText(List<string> projectChanges, bool hasManager)
@@ -56,7 +55,7 @@ namespace Compatible.MiniGolf.Editor
                 text += "Changes to your project:\n" + string.Join("\n", projectChanges.Select(c => "• " + c)) + "\n\n";
             text += hasManager
                 ? "Adds another course to this scene: a start station, a scoreboard and one placeholder hole."
-                : "Adds to this scene: a golf manager, the player kit template and a course with a start station, a scoreboard and one placeholder hole you can play in ClientSim straight away.";
+                : "Adds to this scene: a golf manager, the player kit template, the world's catalog of cosmetics, its starter sounds and a course with a start station, a scoreboard and one placeholder hole you can play in ClientSim straight away.";
             if (!hasManager && Object.FindObjectOfType<VRC_SceneDescriptor>() == null)
                 text += " The scene has no VRChat world descriptor, so it also adds one (VRCWorld) and a ground plane.";
             text += "\n\nNext: Getting started explains how to build your own holes.";
@@ -129,7 +128,22 @@ namespace Compatible.MiniGolf.Editor
             Undo.RegisterCreatedObjectUndo(managerGo, "Add to Scene");
             var manager = UdonSharpUndo.AddComponent<GolfManager>(managerGo);
             EnsureKitTemplate(manager, ballLayer);
+            GolfCatalogTools.EnsureCatalog(manager);
+            EnsureSoundSet(manager);
             return manager;
+        }
+
+        /// <summary>
+        /// Give a manager with no sound set the starter one, from the package's prefab. The
+        /// validator's Fix for a world made before sounds.
+        /// </summary>
+        public static GolfSoundSet EnsureSoundSet(GolfManager manager)
+        {
+            if (manager.soundSet != null) return manager.soundSet;
+            GameObject go = MiniGolfPrefabs.Instantiate(MiniGolfPrefabs.SoundSet, manager.transform, "Add sound set");
+            var set = go.GetComponent<GolfSoundSet>();
+            GolfRefresh.Edit(manager, "Set sound set", () => manager.soundSet = set);
+            return set;
         }
 
         private static void EnsureKitTemplate(GolfManager manager, int ballLayer)

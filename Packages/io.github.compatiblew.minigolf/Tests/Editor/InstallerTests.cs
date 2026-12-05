@@ -70,6 +70,38 @@ namespace Compatible.MiniGolf.Tests
         }
 
         [Test]
+        public void After_Add_to_Scene_balls_hit_walls_and_bumpers_and_never_players_and_players_walk_through_them()
+        {
+            MiniGolfInstaller.AddToScene();
+
+            int ball = LayerMask.NameToLayer("MiniGolfBall"), walkthrough = LayerMask.NameToLayer("Walkthrough");
+            int player = LayerMask.NameToLayer("Player"), playerLocal = LayerMask.NameToLayer("PlayerLocal");
+            Assert.IsFalse(Physics.GetIgnoreLayerCollision(ball, walkthrough), "balls hit walls and bumpers");
+            Assert.IsTrue(Physics.GetIgnoreLayerCollision(ball, player) && Physics.GetIgnoreLayerCollision(ball, playerLocal), "balls never hit players");
+            Assert.IsTrue(Physics.GetIgnoreLayerCollision(walkthrough, player) && Physics.GetIgnoreLayerCollision(walkthrough, playerLocal),
+                "players walk through walls and bumpers (VRChat's own collision matrix)");
+        }
+
+        [Test]
+        public void Add_to_Scene_makes_balls_hit_walls_and_bumpers_in_a_project_where_they_didnt()
+        {
+            int ball = LayerMask.NameToLayer("MiniGolfBall"), walkthrough = LayerMask.NameToLayer("Walkthrough");
+            Physics.IgnoreLayerCollision(ball, walkthrough, true);
+            try
+            {
+                CollectionAssert.IsNotEmpty(MiniGolfSetup.PendingProjectChanges(), "Add to Scene says it sets the collision matrix");
+
+                MiniGolfInstaller.AddToScene();
+
+                Assert.IsFalse(Physics.GetIgnoreLayerCollision(ball, walkthrough));
+            }
+            finally
+            {
+                Physics.IgnoreLayerCollision(ball, walkthrough, false);
+            }
+        }
+
+        [Test]
         public void Add_to_Scenes_placeholder_hole_is_built_from_starter_pieces()
         {
             GolfHole hole = MiniGolfInstaller.AddToScene().holes[0];
@@ -93,19 +125,92 @@ namespace Compatible.MiniGolf.Tests
             Assert.IsNotNull(station.settingsPage, "settings page");
 
             CollectionAssert.AreEquivalent(
-                new[] { GolfPanel.ActStartCourse, GolfPanel.ActResume, GolfPanel.ActShowSettings },
+                new[] { GolfPanel.ActStartCourse, GolfPanel.ActResume, GolfPanel.ActShowSettings, GolfPanel.ActShowCosmetics, GolfPanel.ActShowSound, GolfPanel.ActShowHowToPlay, GolfPanel.ActFit },
                 Actions(station.mainPage));
             CollectionAssert.AreEquivalent(
                 new[]
                 {
                     GolfPanel.ActToggleSwing, GolfPanel.ActToggleGuide, GolfPanel.ActPutterAuto, GolfPanel.ActPutterLonger,
                     GolfPanel.ActPutterShorter, GolfPanel.ActHeadBigger, GolfPanel.ActHeadSmaller, GolfPanel.ActShowMain,
+                    GolfPanel.ActToggleEasierPutting,
                 },
                 Actions(station.settingsPage));
             Assert.IsTrue(station.GetComponentsInChildren<GolfButton>(true).All(b => b.panel == station), "every button presses the station");
 
             GolfPanel teePanel = course.holes[0].GetComponentInChildren<GolfPanel>(true);
             CollectionAssert.AreEquivalent(new[] { GolfPanel.ActResetBall, GolfPanel.ActSkipHole }, Actions(teePanel.gameObject));
+        }
+
+        [Test]
+        public void The_start_station_has_a_cosmetics_page_with_a_preview_ball_and_putter()
+        {
+            GolfCourse course = MiniGolfInstaller.AddToScene();
+            GolfPanel station = course.GetComponentsInChildren<GolfPanel>(true).Single(p => p.course == course);
+
+            Assert.IsNotNull(station.cosmeticsPage, "cosmetics page");
+            Assert.IsFalse(station.cosmeticsPage.activeSelf, "the main page shows first");
+            CollectionAssert.AreEquivalent(
+                new[]
+                {
+                    GolfPanel.ActColourPrevious, GolfPanel.ActColourNext, GolfPanel.ActPatternPrevious, GolfPanel.ActPatternNext,
+                    GolfPanel.ActTrailPrevious, GolfPanel.ActTrailNext, GolfPanel.ActPutterHeadPrevious, GolfPanel.ActPutterHeadNext,
+                    GolfPanel.ActToggleOtherTrails, GolfPanel.ActShowMain,
+                },
+                Actions(station.cosmeticsPage));
+            CollectionAssert.AreEquivalent(
+                new[] { GolfPanel.ActTrailPrevious, GolfPanel.ActTrailNext, GolfPanel.ActToggleOtherTrails },
+                station.trailControls.SelectMany(c => c.GetComponentsInChildren<GolfButton>(true)).Select(b => b.action),
+                "a world with the trail slot off hides the trail buttons");
+            Assert.IsNotNull(station.previewHead, "the preview putter shows the player's head");
+            Assert.IsTrue(station.previewHead.transform.IsChildOf(station.cosmeticsPage.transform));
+            Assert.IsNotNull(station.previewBall, "preview ball");
+            Assert.IsTrue(station.previewBall.transform.IsChildOf(station.cosmeticsPage.transform));
+            Assert.AreSame(Object.FindObjectOfType<GolfManager>(true).kitTemplate.ball.ballRenderer.sharedMaterial, station.previewBall.sharedMaterial,
+                "the preview uses the ball's own material, so it shows the look the ball will have");
+            Assert.IsTrue(station.cosmeticsPage.GetComponentsInChildren<Renderer>(true).Any(r => r.name.Contains("Head")), "a preview putter");
+            Assert.IsEmpty(station.cosmeticsPage.GetComponentsInChildren<Collider>(true).Where(c => c.GetComponent<GolfButton>() == null),
+                "only the buttons can be pressed");
+        }
+
+        [Test]
+        public void The_cosmetics_pages_buttons_fit_on_the_board_without_overlapping_each_other_the_text_or_the_preview()
+        {
+            GolfCourse course = MiniGolfInstaller.AddToScene();
+            GolfPanel station = course.GetComponentsInChildren<GolfPanel>(true).Single(p => p.course == course);
+            station.cosmeticsPage.SetActive(true);   // as when a player opens it
+            Physics.SyncTransforms();
+            Bounds[] buttons = station.cosmeticsPage.GetComponentsInChildren<GolfButton>(true).Select(b => b.GetComponent<Collider>().bounds).ToArray();
+            Bounds board = station.transform.Find("Board").GetComponent<Renderer>().bounds;
+            float textBottom = station.infoText.GetComponent<RectTransform>().position.y - 0.11f;   // the info text is 0.22 m tall
+            Bounds preview = new Bounds(station.previewBall.bounds.center, Vector3.zero);
+            foreach (Renderer r in station.previewBall.transform.parent.GetComponentsInChildren<Renderer>(false)) preview.Encapsulate(r.bounds);
+
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                Assert.That(buttons[i].min.x, Is.GreaterThanOrEqualTo(board.min.x), "on the board");
+                Assert.That(buttons[i].max.x, Is.LessThanOrEqualTo(board.max.x), "on the board");
+                Assert.That(buttons[i].min.y, Is.GreaterThanOrEqualTo(board.min.y), "on the board");
+                Assert.That(buttons[i].max.y, Is.LessThanOrEqualTo(textBottom), "below the text, at " + buttons[i].center);
+                Assert.IsFalse(Overlap(buttons[i], preview), "clear of the preview, at " + buttons[i].center);
+                for (int j = i + 1; j < buttons.Length; j++)
+                    Assert.IsFalse(Overlap(buttons[i], buttons[j]), "buttons at " + buttons[i].center + " and " + buttons[j].center);
+            }
+        }
+
+        /// <summary>Two boxes overlap on the board's face (x and y).</summary>
+        private static bool Overlap(Bounds a, Bounds b)
+        {
+            return a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y;
+        }
+
+        [Test]
+        public void The_cosmetics_page_says_what_the_player_shows_in_each_slot()
+        {
+            Assert.AreEqual("Colour: Teal  |  Pattern: Stripes\nTrail: Streak  |  Putter head: Blade\nOther players' trails shown",
+                GolfPanel.CosmeticsText("Teal", "Stripes", "Streak", "Blade", true, true));
+            StringAssert.EndsWith("Other players' trails hidden", GolfPanel.CosmeticsText("Teal", "Stripes", "Streak", "Blade", true, false));
+            Assert.AreEqual("Colour: Teal  |  Pattern: Stripes\nPutter head: Blade", GolfPanel.CosmeticsText("Teal", "Stripes", "Streak", "Blade", false, true),
+                "a world with the trail slot off leaves trails out");
         }
 
         [Test]
